@@ -111,6 +111,11 @@ export const keywordRankings = pgTable("keyword_rankings", {
   position:   integer("position"),
   /** Month in "YYYY-MM" format e.g. "2026-09" */
   month:      text("month").notNull(),
+  searchVolume: integer("search_volume"),
+  searchIntent: text("search_intent"),
+  landingUrl:   text("landing_url"),
+  /** Keyword group = sheet tab it came from, e.g. "Brand" / "Non-Brand" */
+  segment:      text("segment"),
   recordedAt: timestamp("recorded_at").defaultNow().notNull(),
 })
 

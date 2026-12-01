@@ -1,108 +1,218 @@
 /**
- * Shared helper: fetch a Google Sheet and extract keyword + position pairs.
+ * Read a public Google Sheet of keyword rankings.
+ *
+ * Expected layout (column order does not matter, headers are auto-detected):
+ *   Keyword | Search Volume | Search Intent | Landing URL | Jun'26 | Jul'26 | Aug'26 | ...
+ *
+ * Tolerates real-world report sheets: title/notes rows above the header, a two-row
+ * header band ("Ranking" over dates), month headers without a year ("Sep", "Nov (1–25)"),
+ * and several tabs (e.g. "Brand", "Non-Brand") which become keyword groups.
+ * Adding a new month = adding a new column. No re-mapping needed.
  */
+import * as XLSX from "xlsx"
+import { ym, cleanHeader, parseMonthColumn, parseMonthOnly } from "./month-header"
+import { builtInGsheetConfig, type GsheetConfig } from "./built-in-sheets"
 
-export interface SheetRankingRow {
+export { parseMonthColumn, parseMonthOnly }
+
+export interface SheetKeyword {
   keyword: string
-  position: number | null
+  segment: string | null // tab the keyword came from when several tabs are read
+  searchVolume: number | null
+  searchIntent: string | null
+  landingUrl: string | null
+  positions: Record<string, number | null> // "YYYY-MM" → position
 }
 
-export interface MonthData {
-  month: string   // "YYYY-MM"
-  label: string   // original column name e.g. "Jun'26"
-  rows: SheetRankingRow[]
+export interface SheetMonth {
+  month: string // "YYYY-MM"
+  label: string // header as written in the sheet, e.g. "Jun'26"
+  ranked: number // keywords with a position this month
 }
 
-interface RankingMapping {
+export interface SheetColumns {
   keyword: string
-  currentRank: string
-  [key: string]: string
+  searchVolume: string | null
+  searchIntent: string | null
+  landingUrl: string | null
 }
 
-// ─── Month name parser ────────────────────────────────────────────────────────
-
-const MONTH_MAP: Record<string, string> = {
-  jan: "01", feb: "02", mar: "03", apr: "04",
-  may: "05", jun: "06", jul: "07", aug: "08",
-  sep: "09", sept: "09", oct: "10", nov: "11", dec: "12",
-  january: "01", february: "02", march: "03", april: "04",
-  june: "06", july: "07", august: "08", september: "09",
-  october: "10", november: "11", december: "12",
+export interface ParsedRankingSheet {
+  keywords: SheetKeyword[]
+  months: SheetMonth[] // ascending
+  columns: SheetColumns
+  tabs: string[]
 }
+
+// ─── Cell parsers ─────────────────────────────────────────────────────────────
+
+/** "5", "#5", "5.0" → 5. Blank, "-", "NR", "Not in 100", ">100", "100+" → null (not ranking). */
+export function parsePosition(raw: string): number | null {
+  const v = (raw ?? "").trim()
+  if (!v || /[>+]/.test(v) || !/^#?\d/.test(v)) return null
+  const n = parseFloat(v.replace(/^#/, ""))
+  if (!isFinite(n) || n < 1) return null
+  return Math.round(n)
+}
+
+/** "1,200", "1.2K", "12k", "1.5M", "100-1K" (lower bound) → integer. */
+export function parseVolume(raw: string): number | null {
+  const v = (raw ?? "").trim().toLowerCase().replace(/[,\s]/g, "")
+  const m = v.match(/^(\d+(?:\.\d+)?)([km])?/)
+  if (!m) return null
+  const n = parseFloat(m[1]) * (m[2] === "k" ? 1000 : m[2] === "m" ? 1_000_000 : 1)
+  return isFinite(n) ? Math.round(n) : null
+}
+
+/** Normalises intent labels: "info", "I", "Informational" → "Informational". */
+export function normaliseIntent(raw: string): string | null {
+  const v = (raw ?? "").trim()
+  if (!v) return null
+  const l = v.toLowerCase()
+  if (l === "i" || l.startsWith("info")) return "Informational"
+  if (l === "c" || l.startsWith("comm")) return "Commercial"
+  if (l === "t" || l.startsWith("trans")) return "Transactional"
+  if (l === "n" || l.startsWith("nav")) return "Navigational"
+  if (l.startsWith("local")) return "Local"
+  return v.charAt(0).toUpperCase() + v.slice(1)
+}
+
+// ─── Single tab parser ────────────────────────────────────────────────────────
+
+const KEYWORD_HEADER = /^(key ?words?|kewords?|key ?phrases?|search terms?|search quer(y|ies)|quer(y|ies))$/
 
 /**
- * Try to parse a column header as a month, e.g.:
- *   "Jun'26" → "2026-06"
- *   "Jul 26" → "2026-07"
- *   "Aug-26" → "2026-08"
- *   "Sept'26" → "2026-09"
- *   "June 2026" → "2026-06"
- *   "2026-09" → "2026-09"
- * Returns null if not a recognizable month column.
+ * Parse one tab's rows. `today` anchors the year for month-only headers:
+ * the last month column holding data is taken to be the most recent such month not after today.
  */
-export function parseMonthColumn(col: string): string | null {
-  const clean = col.trim()
+export function parseRankingRows(rows: string[][], segment: string | null = null, today = new Date(), currentRankCol?: string): { sheet?: ParsedRankingSheet; error?: string } {
+  const norm = (s: string) => (s ?? "").trim().toLowerCase()
 
-  // Already in YYYY-MM format
-  if (/^\d{4}-\d{2}$/.test(clean)) return clean
+  // Header row = first of the top 15 rows that has a Keyword-like cell
+  const hi = rows.slice(0, 15).findIndex(r => r.some(c => KEYWORD_HEADER.test(norm(c)) || /\bkeywords?\b/.test(norm(c)) && norm(c).length <= 20))
+  if (hi < 0) return { error: `No "Keyword" column found${segment ? ` in tab "${segment}"` : ""}.` }
 
-  const lower = clean.toLowerCase()
+  // A band row above the header ("Search Volume" over several columns, "Ranking" over dates) is merged in
+  const own = rows[hi].map(h => (h ?? "").trim())
+  const above = hi > 0 ? rows[hi - 1].map(h => (h ?? "").trim()) : []
+  const useBand = above.filter(Boolean).length >= 2
+  let carry = ""
+  const headers = own.map((h, i) => {
+    if (!useBand) return h
+    if (above[i]) carry = above[i]
+    return [carry, h].filter(Boolean).join(" ")
+  })
+  const lower = headers.map(norm)
+  const isMonth = (i: number) => parseMonthColumn(headers[i]) !== null || parseMonthOnly(own[i]) !== null
+  const findCol = (patterns: RegExp[], exclude: number[] = []) =>
+    lower.findIndex((h, i) => !exclude.includes(i) && !isMonth(i) && patterns.some(p => p.test(h)))
 
-  // "Jun'26" / "Jul 26" / "Aug-26" / "Sept'26"
-  const short = lower.match(/^([a-z]{3,9})['’\s\-_](\d{2})$/)
-  if (short) {
-    const mo = MONTH_MAP[short[1]]
-    if (mo) return `20${short[2]}-${mo}`
-  }
+  const ki = own.findIndex(c => KEYWORD_HEADER.test(norm(c)) || /\bkeywords?\b/.test(norm(c)) && norm(c).length <= 20)
+  const vi = findCol([/volume/, /\bmsv\b/, /\bsv\b/, /searches/], [ki])
+  const ii = findCol([/intent/], [ki, vi])
+  const ui = findCol([/url/, /landing/, /target page/, /^page$/], [ki, vi, ii])
+  const fixed = [ki, vi, ii, ui]
 
-  // "June 2026" / "Jun 2026"
-  const long = lower.match(/^([a-z]{3,9})\s+(\d{4})$/)
-  if (long) {
-    const mo = MONTH_MAP[long[1]]
-    if (mo) return `${long[2]}-${mo}`
-  }
+  const dataRows = rows.slice(hi + 1).filter(r => (r[ki] ?? "").trim())
+  const hasData = (col: number) => dataRows.some(r => parsePosition(r[col] ?? "") !== null)
 
-  // "2026 Jun" / "2026 June"
-  const reverse = lower.match(/^(\d{4})\s+([a-z]{3,9})$/)
-  if (reverse) {
-    const mo = MONTH_MAP[reverse[2]]
-    if (mo) return `${reverse[1]}-${mo}`
-  }
+  // Explicit "month + year" headers
+  const monthCols: { index: number; label: string; month: string }[] = []
+  own.forEach((_, i) => {
+    if (fixed.includes(i)) return
+    const month = parseMonthColumn(headers[i]) ?? parseMonthColumn(own[i])
+    if (month) monthCols.push({ index: i, label: own[i] || headers[i], month })
+  })
 
-  return null
-}
-
-// ─── CSV parser ───────────────────────────────────────────────────────────────
-
-function parseCSV(text: string): string[][] {
-  const rows: string[][] = []
-  for (const line of text.split(/\r?\n/)) {
-    if (!line.trim()) continue
-    const row: string[] = []
-    let cur = "", inQ = false
-    for (let i = 0; i < line.length; i++) {
-      const ch = line[i]
-      if (ch === '"') {
-        if (inQ && line[i + 1] === '"') { cur += '"'; i++ }
-        else inQ = !inQ
-      } else if (ch === ',' && !inQ) {
-        row.push(cur.trim()); cur = ""
-      } else cur += ch
+  // Month-only headers: years roll forward left→right, anchored on the latest column that has data
+  const onlyCols = own.map((h, i) => ({ i, mo: fixed.includes(i) || monthCols.some(c => c.index === i) ? null : parseMonthOnly(h) }))
+    .filter((c): c is { i: number; mo: number } => c.mo !== null)
+  if (onlyCols.length) {
+    let rel = 0
+    const seq = onlyCols.map((c, k) => {
+      if (k > 0 && c.mo <= onlyCols[k - 1].mo) rel++
+      return { ...c, rel }
+    })
+    const last = [...seq].reverse().find(c => hasData(c.i))
+    if (last) {
+      const lastYear = last.mo <= today.getMonth() + 1 ? today.getFullYear() : today.getFullYear() - 1
+      const base = lastYear - last.rel
+      for (const c of seq) monthCols.push({ index: c.i, label: own[c.i], month: ym(base + c.rel, c.mo)! })
     }
-    row.push(cur.trim())
-    rows.push(row)
   }
-  return rows
+
+  // Older configs mapped a single "current rank" column; with no month columns it counts as this month
+  if (monthCols.length === 0 && currentRankCol) {
+    const ci = own.findIndex(h => norm(h) === norm(currentRankCol))
+    if (ci >= 0 && !fixed.includes(ci)) monthCols.push({ index: ci, label: own[ci], month: ym(today.getFullYear(), today.getMonth() + 1)! })
+  }
+
+  const seen = new Set<string>()
+  const uniqueMonthCols = monthCols.filter(c => !seen.has(c.month) && seen.add(c.month))
+  if (uniqueMonthCols.length === 0)
+    return { error: `No month columns found${segment ? ` in tab "${segment}"` : ""}. Name ranking columns like Sep'26, Oct'26 (or Sep, Oct, or 2026-10).` }
+
+  const byKeyword = new Map<string, SheetKeyword>()
+  for (const row of dataRows) {
+    const keyword = (row[ki] ?? "").trim().replace(/\s+/g, " ")
+    const key = keyword.toLowerCase()
+    if (!keyword || byKeyword.has(key)) continue
+    const positions: Record<string, number | null> = {}
+    for (const c of uniqueMonthCols) positions[c.month] = parsePosition(row[c.index] ?? "")
+    byKeyword.set(key, {
+      keyword,
+      segment,
+      searchVolume: vi >= 0 ? parseVolume(row[vi] ?? "") : null,
+      searchIntent: ii >= 0 ? normaliseIntent(row[ii] ?? "") : null,
+      landingUrl: ui >= 0 ? ((row[ui] ?? "").trim() || null) : null,
+      positions,
+    })
+  }
+  const keywords = Array.from(byKeyword.values())
+  if (keywords.length === 0) return { error: `No keyword rows${segment ? ` in tab "${segment}"` : ""}.` }
+
+  // A month column with no positions yet (e.g. next month added in advance) is not history yet
+  const months: SheetMonth[] = uniqueMonthCols
+    .map(c => ({ month: c.month, label: c.label, ranked: keywords.filter(k => k.positions[c.month] !== null).length }))
+    .filter(m => m.ranked > 0)
+    .sort((a, b) => a.month.localeCompare(b.month))
+  if (months.length === 0) return { error: `Month columns were found${segment ? ` in tab "${segment}"` : ""} but they contain no ranking positions yet.` }
+
+  return {
+    sheet: {
+      keywords,
+      months,
+      tabs: segment ? [segment] : [],
+      columns: {
+        keyword: own[ki],
+        searchVolume: vi >= 0 ? headers[vi] : null,
+        searchIntent: ii >= 0 ? headers[ii] : null,
+        landingUrl: ui >= 0 ? headers[ui] : null,
+      },
+    },
+  }
 }
 
-// ─── Fetch raw sheet ──────────────────────────────────────────────────────────
+// ─── Workbook download ────────────────────────────────────────────────────────
+
+export function extractSheetId(url: string): string | null {
+  if (/\/spreadsheets\/d\/e\//.test(url)) return url.match(/\/spreadsheets\/d\/e\/([a-zA-Z0-9_-]+)/)?.[1] ?? null
+  return url.match(/\/spreadsheets\/d\/([a-zA-Z0-9_-]+)/)?.[1] ?? null
+}
 
 /**
- * CSV export URL for a Google Sheets link, or null if it isn't one. Handles:
- *   - normal links  …/spreadsheets/d/<id>/edit   → read by tab name
- *   - published links  …/spreadsheets/d/e/2PACX-…/pubhtml  ("File → Share → Publish to web")
- *     → read by the gid in the link (first tab if none)
+ * Whole-workbook .xlsx download URL. Handles:
+ *   - normal links     …/spreadsheets/d/<id>/edit             ("Anyone with the link can view")
+ *   - published links  …/spreadsheets/d/e/2PACX-…/pubhtml     ("File → Share → Publish to web")
  */
+function workbookUrl(gsheetUrl: string): string | null {
+  const pub = gsheetUrl.match(/\/spreadsheets\/d\/e\/([a-zA-Z0-9_-]+)/)
+  if (pub) return `https://docs.google.com/spreadsheets/d/e/${pub[1]}/pub?output=xlsx`
+  const id = gsheetUrl.match(/\/spreadsheets\/d\/([a-zA-Z0-9_-]+)/)?.[1]
+  return id ? `https://docs.google.com/spreadsheets/d/${id}/export?format=xlsx` : null
+}
+
+/** Single-tab CSV URL, used by the admin column preview for Excel-style mapping. */
 export function sheetCsvUrl(gsheetUrl: string, gsheetTab: string): string | null {
   const pub = gsheetUrl.match(/\/spreadsheets\/d\/e\/([a-zA-Z0-9_-]+)/)
   if (pub) {
@@ -114,134 +224,122 @@ export function sheetCsvUrl(gsheetUrl: string, gsheetTab: string): string | null
   return `https://docs.google.com/spreadsheets/d/${match[1]}/gviz/tq?tqx=out:csv&sheet=${encodeURIComponent(gsheetTab || "Sheet1")}`
 }
 
-async function fetchSheetCSV(gsheetUrl: string, gsheetTab: string): Promise<{ allRows: string[][]; error?: string }> {
-  const csvUrl = sheetCsvUrl(gsheetUrl, gsheetTab)
-  if (!csvUrl) return { allRows: [], error: "Invalid Google Sheets URL" }
+const pad2 = (n: number) => String(n).padStart(2, "0")
+
+/** Cell → text as shown in Sheets; date-formatted cells become "YYYY-MM-DD" so headers parse reliably. */
+function sheetToRows(ws: XLSX.WorkSheet): string[][] {
+  if (!ws["!ref"]) return []
+  const range = XLSX.utils.decode_range(ws["!ref"])
+  const rows: string[][] = []
+  for (let r = range.s.r; r <= range.e.r; r++) {
+    const row: string[] = []
+    for (let c = range.s.c; c <= range.e.c; c++) {
+      const cell = ws[XLSX.utils.encode_cell({ r, c })] as XLSX.CellObject | undefined
+      if (!cell || cell.v === undefined || cell.v === null) { row.push(""); continue }
+      if (cell.t === "n" && cell.z && XLSX.SSF.is_date(String(cell.z))) {
+        const d = XLSX.SSF.parse_date_code(cell.v as number)
+        row.push(`${d.y}-${pad2(d.m)}-${pad2(d.d)}`)
+      } else {
+        row.push(String(cell.w ?? cell.v).trim())
+      }
+    }
+    rows.push(row)
+  }
+  return rows
+}
+
+/**
+ * Downloads the whole sheet as .xlsx (works for "Anyone with the link can view").
+ * Unlike the gviz CSV endpoint this does not coerce column types, which would blank
+ * text headers like "Sep" sitting in a numeric column.
+ */
+async function fetchWorkbook(gsheetUrl: string, timeoutMs: number): Promise<{ wb?: XLSX.WorkBook; error?: string }> {
+  const url = workbookUrl(gsheetUrl)
+  if (!url) return { error: "Invalid Google Sheets link. It should look like https://docs.google.com/spreadsheets/d/…" }
 
   try {
-    const res = await fetch(csvUrl, { headers: { "User-Agent": "Mozilla/5.0" }, next: { revalidate: 0 } })
-    if (!res.ok) return { allRows: [], error: `HTTP ${res.status}` }
-    const text = await res.text()
-    if (text.includes("google-visualization-errors") || /^\s*<(!doctype|html)/i.test(text))
-      return { allRows: [], error: "Sheet not found or not public. Enable 'Anyone with link can view' or 'Publish to web'." }
-    const allRows = parseCSV(text)
-    if (!allRows.length) return { allRows: [], error: "Sheet is empty" }
-    return { allRows }
+    const ctrl = new AbortController()
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs)
+    const res = await fetch(url, {
+      signal: ctrl.signal, headers: { "User-Agent": "Mozilla/5.0" }, cache: "no-store", redirect: "follow",
+    })
+    clearTimeout(timer)
+    const buf = Buffer.from(await res.arrayBuffer())
+    // xlsx files are zip archives ("PK"); anything else is Google's sign-in / error page
+    if (!res.ok || buf.length < 4 || buf[0] !== 0x50 || buf[1] !== 0x4b) {
+      return { error: "Google refused access to this sheet. Set sharing to 'Anyone with the link → Viewer' and try again." }
+    }
+    return { wb: XLSX.read(buf, { type: "buffer", cellNF: true }) }
   } catch (e) {
-    return { allRows: [], error: e instanceof Error ? e.message : "Unknown error" }
+    const aborted = e instanceof Error && e.name === "AbortError"
+    return { error: aborted ? "Google Sheets took too long to respond. Try again." : (e instanceof Error ? e.message : "Could not fetch sheet") }
   }
 }
 
-// ─── Single month fetch (existing behaviour) ─────────────────────────────────
+/**
+ * Parse the chosen tabs and merge them. `tabSpec`:
+ *   ""                    → every tab that looks like a ranking table (Keyword column + 2 or more month columns)
+ *   "Sheet1"              → that tab only
+ *   "Non-Brand, Brand"    → those tabs; each tab name becomes the keyword's group
+ */
+export function parseWorkbook(wb: XLSX.WorkBook, tabSpec: string, today = new Date(), currentRankCol?: string): { sheet?: ParsedRankingSheet; error?: string } {
+  const wanted = tabSpec.split(",").map(t => t.trim()).filter(Boolean)
+  const byLower = new Map(wb.SheetNames.map(n => [n.toLowerCase(), n]))
 
-export async function fetchSheetRankings(
-  gsheetUrl: string,
-  gsheetTab: string,
-  mapping: RankingMapping,
-): Promise<{ rows: SheetRankingRow[]; error?: string }> {
-  const { allRows, error } = await fetchSheetCSV(gsheetUrl, gsheetTab)
-  if (error) return { rows: [], error }
+  let tabs: string[]
+  if (wanted.length) {
+    const missing = wanted.filter(t => !byLower.has(t.toLowerCase()))
+    if (missing.length) return { error: `Tab ${missing.map(t => `"${t}"`).join(", ")} not found. Tabs in this sheet: ${wb.SheetNames.join(", ")}` }
+    tabs = wanted.map(t => byLower.get(t.toLowerCase())!)
+  } else {
+    tabs = wb.SheetNames
+  }
 
-  const headers = allRows[0].map(h => h.trim())
-  const ki = headers.indexOf(mapping.keyword)
-  const ri = headers.indexOf(mapping.currentRank)
+  const parsed: ParsedRankingSheet[] = []
+  const errors: string[] = []
+  const multi = tabs.length > 1
+  for (const name of tabs) {
+    const { sheet, error } = parseRankingRows(sheetToRows(wb.Sheets[name]), multi ? name : null, today, currentRankCol)
+    if (sheet && (wanted.length || sheet.months.length >= 2)) parsed.push({ ...sheet, tabs: [name] })
+    else if (error) errors.push(`${name}: ${error}`)
+  }
 
-  if (ki < 0) return { rows: [], error: `Keyword column "${mapping.keyword}" not found in sheet` }
-  if (ri < 0) return { rows: [], error: `Position column "${mapping.currentRank}" not found in sheet` }
+  if (!parsed.length) {
+    return { error: wanted.length || tabs.length === 1
+      ? errors[0]?.replace(/^[^:]+: /, "") ?? "No ranking data found."
+      : `No ranking table found in any tab (${wb.SheetNames.join(", ")}). Enter the tab name(s) to read.` }
+  }
 
-  const rows: SheetRankingRow[] = allRows.slice(1)
-    .map(row => ({
-      keyword: (row[ki] ?? "").trim(),
-      position: (() => { const v = (row[ri] ?? "").trim(); return v && v !== "—" && v !== "-" ? (parseInt(v, 10) || null) : null })(),
-    }))
-    .filter(r => r.keyword)
+  // When auto-detection found exactly one tab, it is not a "group"
+  if (!wanted.length && parsed.length === 1) parsed[0].keywords.forEach(k => { k.segment = null })
 
-  return { rows }
+  const seen = new Set<string>()
+  const keywords = parsed.flatMap(p => p.keywords).filter(k => !seen.has(k.keyword.toLowerCase()) && seen.add(k.keyword.toLowerCase()))
+  const monthMap = new Map<string, SheetMonth>()
+  for (const m of parsed.flatMap(p => p.months)) if (!monthMap.has(m.month)) monthMap.set(m.month, m)
+  const months = Array.from(monthMap.values())
+    .map(m => ({ ...m, ranked: keywords.filter(k => (k.positions[m.month] ?? null) !== null).length }))
+    .sort((a, b) => a.month.localeCompare(b.month))
+
+  return { sheet: { keywords, months, columns: parsed[0].columns, tabs: parsed.flatMap(p => p.tabs) } }
 }
 
-// ─── All months fetch (NEW) ───────────────────────────────────────────────────
+export async function fetchRankingSheet(cfg: GsheetConfig, timeoutMs = 20000): Promise<{ sheet?: ParsedRankingSheet; error?: string }> {
+  const { wb, error } = await fetchWorkbook(cfg.gsheetUrl, timeoutMs)
+  if (error || !wb) return { error }
+  return parseWorkbook(wb, cfg.gsheetTab, new Date(), cfg.currentRankCol)
+}
+
+// ─── Config ───────────────────────────────────────────────────────────────────
+
+export { builtInGsheetConfig, type GsheetConfig }
 
 /**
- * Read every month column from the sheet and return data for all of them.
- * keywordCol = the column name mapped as "keyword" (e.g. "Keyword").
+ * The client's Google Sheet: the one saved in the admin panel, otherwise the built-in
+ * sheet for its slug. Null when rankings were uploaded as Excel/CSV, so a built-in sheet
+ * can't overwrite uploaded months.
  */
-export async function fetchAllMonthRankings(
-  gsheetUrl: string,
-  gsheetTab: string,
-  keywordCol: string,
-): Promise<{ months: MonthData[]; error?: string }> {
-  const { allRows, error } = await fetchSheetCSV(gsheetUrl, gsheetTab)
-  if (error) return { months: [], error }
-
-  const headers = allRows[0].map(h => h.trim())
-  const ki = headers.indexOf(keywordCol)
-  if (ki < 0) return { months: [], error: `Keyword column "${keywordCol}" not found in sheet` }
-
-  // Find all columns that look like a month
-  const monthCols: { index: number; label: string; month: string }[] = []
-  headers.forEach((h, i) => {
-    if (i === ki) return
-    const parsed = parseMonthColumn(h)
-    if (parsed) monthCols.push({ index: i, label: h, month: parsed })
-  })
-
-  if (monthCols.length === 0)
-    return { months: [], error: "No month columns found. Column headers should look like Jun'26, Jul'26, Aug'26 etc." }
-
-  const dataRows = allRows.slice(1)
-
-  const months: MonthData[] = monthCols.map(col => {
-    const rows: SheetRankingRow[] = dataRows
-      .map(row => {
-        const keyword = (row[ki] ?? "").trim()
-        const rawPos = (row[col.index] ?? "").trim()
-        const position = rawPos && rawPos !== "—" && rawPos !== "-" ? (parseInt(rawPos, 10) || null) : null
-        return { keyword, position }
-      })
-      .filter(r => r.keyword)
-    return { month: col.month, label: col.label, rows }
-  })
-
-  return { months }
-}
-
-// ─── Built-in sheets ──────────────────────────────────────────────────────────
-
-/**
- * Ranking sheets wired in code, keyed by client slug — these clients need no
- * admin setup. Rankings set up in the admin panel (a sheet or an Excel/CSV
- * upload) take priority and switch the built-in sheet off.
- * The sheet must be public ("Anyone with the link can view").
- */
-const BUILT_IN_SHEETS: Record<string, { gsheetUrl: string; gsheetTab: string; keywordCol: string }> = {
-  kodacars: {
-    // "Publish to web" link — keeps working even if the sheet's sharing settings change
-    gsheetUrl: "https://docs.google.com/spreadsheets/d/e/2PACX-1vSXhmZROimNwM-VqUDiUM8Rpeoti-O29TXCjgcnvYU13_akY0VuQ23p_RXuNiXE-LkowQ94S74GHvhF/pubhtml",
-    gsheetTab: "Sheet1",
-    keywordCol: "Keyword",
-  },
-}
-
-/** Built-in sheet for a client slug, or null */
-export function builtInGsheetConfig(slug: string | null | undefined) {
-  const s = slug ? BUILT_IN_SHEETS[slug.toLowerCase()] : undefined
-  if (!s) return null
-  return { gsheetUrl: s.gsheetUrl, gsheetTab: s.gsheetTab, mapping: { keyword: s.keywordCol, currentRank: "" } as RankingMapping }
-}
-
-// ─── Helpers ──────────────────────────────────────────────────────────────────
-
-/**
- * Return the client's Google Sheet ranking config: the one saved in client.notes
- * (admin panel) if any, otherwise the built-in sheet for the client's slug.
- * Returns null when rankings were uploaded as Excel/CSV in the admin panel, so the
- * built-in sheet can't overwrite the uploaded months.
- */
-export function extractGsheetConfig(notes: string | null, slug?: string | null): {
-  gsheetUrl: string
-  gsheetTab: string
-  mapping: RankingMapping
-} | null {
+export function extractGsheetConfig(notes: string | null, slug?: string | null): GsheetConfig | null {
   if (notes) {
     try {
       const p = JSON.parse(notes)
@@ -249,17 +347,11 @@ export function extractGsheetConfig(notes: string | null, slug?: string | null):
       if (p?._v === 1 && p.rankingConfig?.type === "gsheet" && p.rankingConfig.gsheetUrl) {
         return {
           gsheetUrl: p.rankingConfig.gsheetUrl,
-          gsheetTab: p.rankingConfig.gsheetTab ?? "Sheet1",
-          mapping: p.rankingConfig.mapping,
+          gsheetTab: p.rankingConfig.gsheetTab ?? "",
+          currentRankCol: p.rankingConfig.mapping?.currentRank || undefined,
         }
       }
     } catch {}
   }
   return builtInGsheetConfig(slug)
-}
-
-/** Return current month as "YYYY-MM" */
-export function currentMonth(): string {
-  const now = new Date()
-  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`
 }

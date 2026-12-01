@@ -3,113 +3,72 @@ import { NextResponse } from "next/server"
 import { getServerSession } from "next-auth"
 import { authOptions } from "@/auth"
 import { db } from "@/lib/db"
-import { clients, keywordRankings } from "@/lib/db/schema"
-import { eq, and } from "drizzle-orm"
-import {
-  fetchSheetRankings,
-  fetchAllMonthRankings,
-  extractGsheetConfig,
-  currentMonth,
-} from "@/lib/gsheet-rankings"
+import { clients } from "@/lib/db/schema"
+import { eq } from "drizzle-orm"
+import { extractGsheetConfig, extractSheetId, type GsheetConfig } from "@/lib/gsheet-rankings"
+import { syncKeywordRankingsFromSheet } from "@/lib/keyword-rankings-sync"
 
 /**
- * POST /api/admin/clients/[id]/sync-keyword-rankings
+ * POST /api/admin/clients/[id]/sync-keyword-rankings  ("Fetch Data")
  *
- * Body options:
- *   { month: "YYYY-MM" }          → sync single month (uses currentRank column)
- *   { syncAll: true }             → detect ALL month columns, sync every one
+ * Body:
+ *   {}                         → fetch from the saved sheet link (or the client's built-in sheet)
+ *   { gsheetUrl, gsheetTab }   → fetch from this link and, if it works, save it as the client's sheet
+ *                                gsheetTab: "" = auto-detect, "Sheet1", or "Non-Brand, Brand"
  */
 export async function POST(req: Request, { params }: { params: Promise<{ id: string }> }) {
   const session = await getServerSession(authOptions)
   if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 })
 
   const { id } = await params
-
   const [client] = await db
-    .select({ id: clients.id, name: clients.name, slug: clients.slug, notes: clients.notes })
+    .select({ id: clients.id, slug: clients.slug, notes: clients.notes })
     .from(clients)
     .where(eq(clients.id, id))
     .limit(1)
-
   if (!client) return NextResponse.json({ error: "Client not found" }, { status: 404 })
 
-  const cfg = extractGsheetConfig(client.notes, client.slug)
-  if (!cfg) {
-    return NextResponse.json({
-      error: "No Google Sheets ranking config found. Set it up in Integrations → Keyword Rankings first.",
-    }, { status: 400 })
+  const body = await req.json().catch(() => ({})) as { gsheetUrl?: string; gsheetTab?: string }
+  const newUrl = body.gsheetUrl?.trim()
+  const hasSavedSheet = extractGsheetConfig(client.notes) !== null
+
+  let cfg: GsheetConfig | null
+  if (newUrl) {
+    if (!extractSheetId(newUrl)) return NextResponse.json({ error: "That is not a Google Sheets link." }, { status: 400 })
+    cfg = { gsheetUrl: newUrl, gsheetTab: body.gsheetTab?.trim() ?? "" }
+  } else {
+    cfg = extractGsheetConfig(client.notes, client.slug)
+  }
+  if (!cfg) return NextResponse.json({ error: "Add a Google Sheet link first." }, { status: 400 })
+
+  const { result, error } = await syncKeywordRankingsFromSheet(id, cfg)
+  if (error || !result) return NextResponse.json({ error }, { status: 400 })
+
+  const fetchedAt = new Date().toISOString()
+  const rankingConfig = {
+    type: "gsheet" as const,
+    gsheetUrl: cfg.gsheetUrl,
+    gsheetTab: cfg.gsheetTab,
+    ...(cfg.currentRankCol ? { mapping: { currentRank: cfg.currentRankCol } } : {}),
+    columns: result.columns,
+    rowCount: result.keywords,
+    lastFetchedAt: fetchedAt,
+    updatedAt: fetchedAt.slice(0, 10),
   }
 
-  const body = await req.json().catch(() => ({}))
-
-  // ── Sync All Months ────────────────────────────────────────────────────────
-  if (body.syncAll) {
-    const { months, error } = await fetchAllMonthRankings(
-      cfg.gsheetUrl,
-      cfg.gsheetTab,
-      cfg.mapping.keyword,
-    )
-
-    if (error) return NextResponse.json({ error }, { status: 400 })
-    if (!months.length) return NextResponse.json({ error: "No month columns detected in sheet" }, { status: 400 })
-
-    const now = new Date()
-    const results: { month: string; label: string; saved: number }[] = []
-
-    for (const { month, label, rows } of months) {
-      if (!rows.length) continue
-      // Delete existing rows for this client + month, then re-insert (idempotent)
-      await db.delete(keywordRankings).where(
-        and(eq(keywordRankings.clientId, id), eq(keywordRankings.month, month))
-      )
-      await db.insert(keywordRankings).values(
-        rows.map(r => ({
-          clientId: id,
-          keyword: r.keyword,
-          position: r.position,
-          month,
-          recordedAt: now,
-        }))
-      )
-      results.push({ month, label, saved: rows.length })
+  // A built-in sheet (wired in code by slug) stays unsaved; links entered in the admin panel are saved
+  const builtIn = !newUrl && !hasSavedSheet
+  if (!builtIn) {
+    let notesObj: Record<string, unknown>
+    try {
+      const parsed = client.notes ? JSON.parse(client.notes) : null
+      notesObj = parsed && parsed._v === 1 ? parsed : { _v: 1, notes: client.notes ?? "" }
+    } catch {
+      notesObj = { _v: 1, notes: client.notes ?? "" }
     }
-
-    return NextResponse.json({
-      success: true,
-      syncAll: true,
-      monthsSynced: results.length,
-      results,
-    })
+    notesObj.rankingConfig = rankingConfig
+    await db.update(clients).set({ notes: JSON.stringify(notesObj), updatedAt: new Date() }).where(eq(clients.id, id))
   }
 
-  // ── Single Month Sync ──────────────────────────────────────────────────────
-  const month =
-    body.month && /^\d{4}-\d{2}$/.test(body.month) ? body.month : currentMonth()
-
-  const { rows, error } = await fetchSheetRankings(cfg.gsheetUrl, cfg.gsheetTab, cfg.mapping)
-
-  if (error) return NextResponse.json({ error }, { status: 400 })
-  if (!rows.length) return NextResponse.json({ error: "Sheet returned no keyword rows" }, { status: 400 })
-
-  await db.delete(keywordRankings).where(
-    and(eq(keywordRankings.clientId, id), eq(keywordRankings.month, month))
-  )
-
-  const now = new Date()
-  await db.insert(keywordRankings).values(
-    rows.map(r => ({
-      clientId: id,
-      keyword: r.keyword,
-      position: r.position,
-      month,
-      recordedAt: now,
-    }))
-  )
-
-  return NextResponse.json({
-    success: true,
-    month,
-    saved: rows.length,
-    sheetUrl: cfg.gsheetUrl,
-  })
+  return NextResponse.json({ success: true, rankingConfig, builtIn, ...result })
 }

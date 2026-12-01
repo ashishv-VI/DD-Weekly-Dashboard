@@ -2,7 +2,8 @@
 import { useEffect, useState, useRef } from "react"
 import { useParams, useRouter } from "next/navigation"
 import Link from "next/link"
-import { parseMonthColumn } from "@/lib/gsheet-rankings"
+import { parseMonthColumn } from "@/lib/month-header"
+import { builtInGsheetConfig } from "@/lib/built-in-sheets"
 
 type Tab = "profile" | "integrations" | "access" | "danger"
 
@@ -37,7 +38,18 @@ function getContrastText(hex: string): string {
 
 interface RankingMapping { keyword: string; prevRank: string; currentRank: string; volume: string; url: string; location: string }
 interface RankingRow { keyword: string; prevRank: number | null; currentRank: number | null; volume: number | null; url: string; location: string }
-interface RankingConfig { type: "excel" | "gsheet"; gsheetUrl: string; gsheetTab: string; mapping: RankingMapping; data: RankingRow[]; rowCount: number; updatedAt: string }
+// Excel uploads carry mapping + data; Google Sheet configs saved by Fetch Data carry columns + lastFetchedAt
+interface RankingConfig {
+  type: "excel" | "gsheet"
+  gsheetUrl: string
+  gsheetTab: string
+  rowCount: number
+  updatedAt: string
+  mapping?: Partial<RankingMapping>
+  data?: RankingRow[]
+  lastFetchedAt?: string
+  columns?: { keyword: string; searchVolume: string | null; searchIntent: string | null; landingUrl: string | null }
+}
 interface BacklinkMonth { month: string; count: number } // month: "2026-07"
 
 function parseNotes(raw: string | null): { industry: string; country: string; assignedTo: string; notes: string; logoUrl: string; themeColor: string; textOnTheme: string; rankingConfig: RankingConfig | null; backlinkMonths: BacklinkMonth[] } {
@@ -146,96 +158,86 @@ function BacklinksCard({ months, onSave }: { months: BacklinkMonth[]; onSave: (m
 
 const INDUSTRIES = ["Technology", "E-commerce", "Healthcare", "Finance", "Real Estate", "Education", "Travel", "Manufacturing", "Legal", "Retail", "Other"]
 
-// ─── Keyword Rankings History Card ────────────────────────────────────────────
+// ─── Keyword Rankings (Google Sheet) ──────────────────────────────────────────
 
 interface KwRow { keyword: string; position: string }
+interface SavedMonth {
+  month: string
+  count: number
+  rows: { keyword: string; position: number | null; searchVolume?: number | null; searchIntent?: string | null }[]
+}
 
-function KeywordRankingsHistoryCard({ clientId, refreshKey }: { clientId: string; refreshKey: number }) {
-  const now = new Date()
-  const defaultMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`
+const kwMonthLabel = (m: string) => {
+  const [y, mo] = m.split("-")
+  return new Date(parseInt(y), parseInt(mo) - 1, 1).toLocaleDateString("en-GB", { month: "long", year: "numeric" })
+}
 
-  const [month, setMonth] = useState(defaultMonth)
-  const [rows, setRows] = useState<KwRow[]>([{ keyword: "", position: "" }])
-  const [saving, setSaving] = useState(false)
+function KeywordRankingsCard({ clientId, slug, config, refreshKey, onConfigChange }: {
+  clientId: string
+  slug: string
+  config: RankingConfig | null
+  refreshKey: number
+  onConfigChange: (cfg: RankingConfig) => void
+}) {
+  const builtIn = !config ? builtInGsheetConfig(slug) : null
+  const shown = config?.type === "gsheet" && config.gsheetUrl
+    ? { url: config.gsheetUrl, tab: config.gsheetTab ?? "" }
+    : builtIn ? { url: builtIn.gsheetUrl, tab: builtIn.gsheetTab } : null
+  const linked = !!shown
+  const [sheetUrl, setSheetUrl] = useState(shown?.url ?? "")
+  const [sheetTab, setSheetTab] = useState(shown?.tab ?? "")
+  const [editing, setEditing] = useState(!linked)
+  const [fetching, setFetching] = useState(false)
   const [status, setStatus] = useState<{ type: "ok" | "err"; msg: string } | null>(null)
-  const [history, setHistory] = useState<{ month: string; count: number }[]>([])
+  const [history, setHistory] = useState<SavedMonth[]>([])
   const [loadingHistory, setLoadingHistory] = useState(true)
   const [expandedMonth, setExpandedMonth] = useState<string | null>(null)
-  const [monthDetail, setMonthDetail] = useState<Record<string, { keyword: string; position: number | null }[]>>({})
   const [deleting, setDeleting] = useState<string | null>(null)
-  const [syncing, setSyncing] = useState(false)
-  const [syncingAll, setSyncingAll] = useState(false)
-  const [syncMonth, setSyncMonth] = useState(defaultMonth)
 
-  const monthLabel = (m: string) => {
-    const [y, mo] = m.split("-")
-    return new Date(parseInt(y), parseInt(mo) - 1, 1).toLocaleDateString("en-GB", { month: "long", year: "numeric" })
-  }
+  const now = new Date()
+  const [manualMonth, setManualMonth] = useState(`${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`)
+  const [manualRows, setManualRows] = useState<KwRow[]>([{ keyword: "", position: "" }])
+  const [savingManual, setSavingManual] = useState(false)
 
   const loadHistory = () => {
-    setLoadingHistory(true)
     fetch(`/api/admin/clients/${clientId}/keyword-rankings`)
       .then(r => r.json())
       .then(d => setHistory(Array.isArray(d.months) ? d.months : []))
       .catch(() => setHistory([]))
       .finally(() => setLoadingHistory(false))
   }
-
   useEffect(() => { loadHistory() }, [clientId, refreshKey]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  const addRow = () => setRows(r => [...r, { keyword: "", position: "" }])
-  const removeRow = (i: number) => setRows(r => r.filter((_, idx) => idx !== i))
-  const updateRow = (i: number, field: keyof KwRow, val: string) =>
-    setRows(r => r.map((row, idx) => idx === i ? { ...row, [field]: val } : row))
-
-  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
-    e.preventDefault()
-    const text = e.clipboardData.getData("text")
-    const lines = text.split(/\r?\n/).map(l => l.trim()).filter(Boolean)
-    const parsed: KwRow[] = lines.map(line => {
-      const parts = line.split(/\t|,/)
-      return { keyword: (parts[0] ?? "").trim(), position: (parts[1] ?? "").trim() }
-    })
-    if (parsed.length) setRows(parsed)
-  }
-
-  const handleSave = async () => {
-    const valid = rows.filter(r => r.keyword.trim())
-    if (!valid.length) { setStatus({ type: "err", msg: "Add at least one keyword." }); return }
-    setSaving(true); setStatus(null)
+  const handleFetch = async (withNewLink: boolean) => {
+    if (withNewLink && !sheetUrl.trim()) { setStatus({ type: "err", msg: "Paste the Google Sheet link first." }); return }
+    setFetching(true); setStatus(null)
     try {
-      const rankings = valid.map(r => ({
-        keyword: r.keyword.trim(),
-        position: r.position.trim() ? parseInt(r.position, 10) || null : null,
-      }))
-      const res = await fetch(`/api/admin/clients/${clientId}/keyword-rankings`, {
+      const res = await fetch(`/api/admin/clients/${clientId}/sync-keyword-rankings`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ month, rankings }),
+        body: JSON.stringify(withNewLink ? { gsheetUrl: sheetUrl.trim(), gsheetTab: sheetTab.trim() } : {}),
       })
       const d = await res.json()
-      if (!res.ok) throw new Error(d.error ?? "Save failed")
-      setStatus({ type: "ok", msg: `Saved ${d.saved} keywords for ${monthLabel(month)}` })
-      setRows([{ keyword: "", position: "" }])
+      if (!res.ok) throw new Error(d.error ?? "Fetch failed")
+      onConfigChange(d.rankingConfig)
+      setEditing(false)
+      const months = (d.months ?? []) as { month: string }[]
+      const tabs = (d.tabs ?? []) as string[]
+      const extras = [d.columns?.searchVolume && "search volume", d.columns?.searchIntent && "search intent", d.columns?.landingUrl && "landing URL"].filter(Boolean)
+      setStatus({
+        type: "ok",
+        msg: `Fetched ${d.keywords} keywords across ${months.length} month${months.length !== 1 ? "s" : ""} (${months.map(m => kwMonthLabel(m.month)).join(", ")})`
+          + (tabs.length ? ` from tab${tabs.length > 1 ? "s" : ""} ${tabs.join(", ")}.` : ".")
+          + (extras.length ? ` Also read ${extras.join(", ")}.` : " No volume or intent column found."),
+      })
       loadHistory()
     } catch (e) {
-      setStatus({ type: "err", msg: e instanceof Error ? e.message : "Save failed" })
-    } finally { setSaving(false) }
-  }
-
-  const handleToggleMonth = async (m: string) => {
-    if (expandedMonth === m) { setExpandedMonth(null); return }
-    setExpandedMonth(m)
-    if (!monthDetail[m]) {
-      const hRow = history.find(h => h.month === m) as any
-      if (hRow?.rows) {
-        setMonthDetail(d => ({ ...d, [m]: hRow.rows.map((r: any) => ({ keyword: r.keyword, position: r.position })) }))
-      }
-    }
+      setStatus({ type: "err", msg: e instanceof Error ? e.message : "Fetch failed" })
+    } finally { setFetching(false) }
   }
 
   const handleDelete = async (m: string) => {
-    if (!confirm(`Delete all keyword rankings for ${monthLabel(m)}?`)) return
+    if (!confirm(`Delete all keyword rankings for ${kwMonthLabel(m)}? Fetching again will restore it if the month is still in the sheet.`)) return
     setDeleting(m)
     try {
       await fetch(`/api/admin/clients/${clientId}/keyword-rankings?month=${m}`, { method: "DELETE" })
@@ -244,151 +246,134 @@ function KeywordRankingsHistoryCard({ clientId, refreshKey }: { clientId: string
     } finally { setDeleting(null) }
   }
 
-  const handleSync = async () => {
-    setSyncing(true); setStatus(null)
-    try {
-      const res = await fetch(`/api/admin/clients/${clientId}/sync-keyword-rankings`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ month: syncMonth }),
-      })
-      const d = await res.json()
-      if (!res.ok) throw new Error(d.error ?? "Sync failed")
-      setStatus({ type: "ok", msg: `Synced ${d.saved} keywords from Google Sheet for ${monthLabel(syncMonth)}` })
-      loadHistory()
-    } catch (e) {
-      setStatus({ type: "err", msg: e instanceof Error ? e.message : "Sync failed" })
-    } finally { setSyncing(false) }
+  const handleManualPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const text = e.clipboardData.getData("text")
+    if (!/[\n\t]/.test(text)) return
+    e.preventDefault()
+    const parsed = text.split(/\r?\n/).map(l => l.trim()).filter(Boolean).map(line => {
+      const parts = line.split(/\t|,/)
+      return { keyword: (parts[0] ?? "").trim(), position: (parts[1] ?? "").trim() }
+    })
+    if (parsed.length) setManualRows(parsed)
   }
 
-  const handleSyncAll = async () => {
-    setSyncingAll(true); setStatus(null)
+  const handleManualSave = async () => {
+    const valid = manualRows.filter(r => r.keyword.trim())
+    if (!valid.length) { setStatus({ type: "err", msg: "Add at least one keyword." }); return }
+    setSavingManual(true); setStatus(null)
     try {
-      const res = await fetch(`/api/admin/clients/${clientId}/sync-keyword-rankings`, {
+      const res = await fetch(`/api/admin/clients/${clientId}/keyword-rankings`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ syncAll: true }),
+        body: JSON.stringify({ month: manualMonth, rankings: valid.map(r => ({ keyword: r.keyword.trim(), position: r.position.trim() ? parseInt(r.position, 10) || null : null })) }),
       })
       const d = await res.json()
-      if (!res.ok) throw new Error(d.error ?? "Sync failed")
-      const labels = (d.results as { label: string; saved: number }[]).map(r => `${r.label} (${r.saved})`).join(", ")
-      setStatus({ type: "ok", msg: `Synced ${d.monthsSynced} months: ${labels}` })
+      if (!res.ok) throw new Error(d.error ?? "Save failed")
+      setStatus({ type: "ok", msg: `Saved ${d.saved} keywords for ${kwMonthLabel(manualMonth)}` })
+      setManualRows([{ keyword: "", position: "" }])
       loadHistory()
     } catch (e) {
-      setStatus({ type: "err", msg: e instanceof Error ? e.message : "Sync all failed" })
-    } finally { setSyncingAll(false) }
+      setStatus({ type: "err", msg: e instanceof Error ? e.message : "Save failed" })
+    } finally { setSavingManual(false) }
   }
+
+  const lastFetched = config?.lastFetchedAt
+    ? new Date(config.lastFetchedAt).toLocaleString("en-GB", { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" })
+    : null
 
   return (
     <div className="border border-gray-200 rounded-xl p-4 space-y-4">
-      <div className="flex items-start justify-between">
+      <div className="flex items-start justify-between gap-3">
         <div>
-          <div className="text-sm font-semibold text-gray-900 flex items-center gap-2">
-            <span>📈</span> Keyword Ranking History
-          </div>
+          <div className="text-sm font-semibold text-gray-900 flex items-center gap-2"><span>📈</span> Keyword Rankings</div>
           <div className="text-xs text-gray-400 mt-0.5">
-            Save monthly keyword positions to the database. The client dashboard shows month-over-month improvement.
+            Link a Google Sheet, update it each month, then press Fetch Data. All months are kept as history for month-over-month comparison.
           </div>
         </div>
-        <span className="text-[10px] bg-blue-50 text-blue-700 border border-blue-100 px-2 py-0.5 rounded-full font-semibold shrink-0">
-          {history.length} month{history.length !== 1 ? "s" : ""} saved
+        <span className={`text-[10px] px-2 py-0.5 rounded-full font-semibold shrink-0 border ${linked ? "bg-emerald-50 text-emerald-700 border-emerald-100" : "bg-gray-100 text-gray-500 border-gray-200"}`}>
+          {builtIn ? "Built-in sheet" : linked ? "Sheet linked" : "Not linked"}
         </span>
       </div>
 
-      {/* ── Option 1: Auto-sync from Google Sheet ── */}
-      <div className="border border-emerald-200 bg-emerald-50 rounded-xl p-4 space-y-3">
-        <div className="flex items-center gap-2">
-          <span className="text-base">🔄</span>
-          <div>
-            <div className="text-xs font-semibold text-emerald-800">Auto-sync from Google Sheet</div>
-            <div className="text-xs text-emerald-600 mt-0.5">
-              Uses the Google Sheet you set up in &ldquo;Keyword Rankings&rdquo; above. Columns like Jun&apos;26, Jul&apos;26, Aug&apos;26 are detected automatically.
+      {/* Sheet link + Fetch */}
+      <div className="border border-emerald-200 bg-emerald-50/60 rounded-xl p-4 space-y-3">
+        {!editing && linked ? (
+          <>
+            <div className="text-xs text-gray-600 space-y-1">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="font-semibold text-gray-700 shrink-0">Sheet:</span>
+                <a href={shown!.url} target="_blank" rel="noreferrer" className="text-blue-600 hover:underline truncate">{shown!.url}</a>
+              </div>
+              <div className="flex items-center gap-3 flex-wrap text-gray-500">
+                <span>Tabs: <span className="font-medium text-gray-700">{shown!.tab || "auto-detect"}</span></span>
+                {builtIn ? <span>· Built-in sheet for this client</span> : config?.rowCount ? <span>· {config.rowCount} keywords</span> : null}
+                {lastFetched && <span>· Last fetched {lastFetched}</span>}
+              </div>
             </div>
-          </div>
-        </div>
-
-        {/* Sync All — primary action */}
-        <button type="button" onClick={handleSyncAll} disabled={syncingAll || syncing}
-          className="w-full bg-emerald-600 text-white px-4 py-2.5 rounded-lg text-sm font-bold hover:bg-emerald-700 disabled:opacity-50 transition-colors flex items-center justify-center gap-2">
-          {syncingAll
-            ? <><span className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin inline-block" /> Syncing all months…</>
-            : "⚡ Sync All Months from Sheet"}
-        </button>
-        <p className="text-xs text-emerald-600 text-center">
-          Reads every month column (Jun&apos;26, Jul&apos;26, Aug&apos;26, Sep&apos;26…) and saves all history in one click
-        </p>
-
-        {/* Sync single month — secondary */}
-        <div className="border-t border-emerald-200 pt-3">
-          <p className="text-xs text-emerald-700 font-semibold mb-2">Or sync one specific month:</p>
-          <div className="flex gap-2 items-end">
-            <div className="flex-1">
-              <input type="month" className="w-full border border-emerald-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500 bg-white"
-                value={syncMonth} onChange={e => setSyncMonth(e.target.value)} />
+            <div className="flex gap-2">
+              <button type="button" onClick={() => handleFetch(false)} disabled={fetching}
+                className="flex-1 bg-emerald-600 text-white px-4 py-2.5 rounded-lg text-sm font-bold hover:bg-emerald-700 disabled:opacity-50 transition-colors flex items-center justify-center gap-2">
+                {fetching
+                  ? <><span className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin inline-block" /> Fetching…</>
+                  : "⟳ Fetch Data"}
+              </button>
+              <button type="button" onClick={() => { setEditing(true); setStatus(null) }} disabled={fetching}
+                className="bg-white border border-gray-200 text-gray-700 px-3 py-2 rounded-lg text-xs font-semibold hover:bg-gray-50 disabled:opacity-50 transition-colors">
+                Change link
+              </button>
             </div>
-            <button type="button" onClick={handleSync} disabled={syncing || syncingAll}
-              className="bg-white border border-emerald-400 text-emerald-700 px-4 py-2 rounded-lg text-sm font-semibold hover:bg-emerald-50 disabled:opacity-50 transition-colors whitespace-nowrap">
-              {syncing ? "Syncing…" : "🔄 Sync This Month"}
-            </button>
-          </div>
-        </div>
-
-        <p className="text-xs text-emerald-500">
-          ⚡ Auto-syncs every month column daily at 06:00 UTC. The client dashboard also reads the sheet live, so edits show up immediately.
-        </p>
-      </div>
-
-      {/* ── Option 2: Manual entry ── */}
-      <div>
-        <div className="text-xs font-semibold text-gray-500 uppercase tracking-wide mb-3">Or enter manually</div>
-
-      {/* Month selector */}
-      <div className="flex gap-2 items-end flex-wrap">
-        <div className="min-w-[160px] flex-1">
-          <label className="block text-xs font-semibold text-gray-600 mb-1">Month</label>
-          <input type="month" className="w-full border border-gray-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
-            value={month} onChange={e => setMonth(e.target.value)} />
-        </div>
-      </div>
-      </div>
-
-      {/* Keyword rows */}
-      <div>
-        <div className="flex items-center justify-between mb-2">
-          <label className="text-xs font-semibold text-gray-600">Keywords &amp; Positions</label>
-          <span className="text-xs text-gray-400">Tip: paste a tab/comma-separated list into any field to bulk-import</span>
-        </div>
-
-        <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
-          {rows.map((row, i) => (
-            <div key={i} className="flex gap-2 items-center">
-              <textarea
-                rows={1}
-                className="flex-1 border border-gray-200 rounded-lg px-2 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-blue-500 resize-none"
-                placeholder="e.g. airport parking chicago"
-                value={row.keyword}
-                onChange={e => updateRow(i, "keyword", e.target.value)}
-                onPaste={i === 0 ? handlePaste : undefined}
-              />
-              <input
-                type="number"
-                min="1"
-                max="1000"
-                className="w-20 border border-gray-200 rounded-lg px-2 py-1.5 text-xs text-center focus:outline-none focus:ring-2 focus:ring-blue-500"
-                placeholder="Rank"
-                value={row.position}
-                onChange={e => updateRow(i, "position", e.target.value)}
-              />
-              {rows.length > 1 && (
-                <button type="button" onClick={() => removeRow(i)} className="text-gray-300 hover:text-red-500 text-xs transition-colors">✕</button>
+          </>
+        ) : (
+          <>
+            <div>
+              <label className="text-xs font-semibold text-gray-700 block mb-1">Google Sheet link</label>
+              <input type="url" value={sheetUrl} onChange={e => setSheetUrl(e.target.value)}
+                placeholder="https://docs.google.com/spreadsheets/d/…"
+                className="w-full border border-gray-200 rounded-lg px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500" />
+            </div>
+            <div className="flex gap-2 items-end">
+              <div className="flex-1">
+                <label className="text-xs font-semibold text-gray-700 block mb-1">Tab name(s) <span className="font-normal text-gray-400">— optional, comma-separated</span></label>
+                <input value={sheetTab} onChange={e => setSheetTab(e.target.value)} placeholder="Blank = auto-detect · e.g. Non-Brand, Brand"
+                  className="w-full border border-gray-200 rounded-lg px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500" />
+              </div>
+              {linked && (
+                <button type="button" onClick={() => { setEditing(false); setSheetUrl(shown!.url); setSheetTab(shown!.tab); setStatus(null) }}
+                  className="text-xs text-gray-500 px-3 py-2 border border-gray-200 rounded-lg bg-white hover:bg-gray-50">Cancel</button>
               )}
+              <button type="button" onClick={() => handleFetch(true)} disabled={fetching || !sheetUrl.trim()}
+                className="bg-emerald-600 text-white px-4 py-2 rounded-lg text-sm font-bold hover:bg-emerald-700 disabled:opacity-50 transition-colors whitespace-nowrap">
+                {fetching ? "Fetching…" : "Connect & Fetch Data"}
+              </button>
             </div>
-          ))}
-        </div>
+            <p className="text-[11px] text-gray-500">Share the sheet as <span className="font-semibold">Anyone with the link → Viewer</span>.</p>
+          </>
+        )}
 
-        <button type="button" onClick={addRow} className="mt-2 text-xs text-blue-600 hover:text-blue-800 font-medium">
-          + Add row
-        </button>
+        <details className="text-xs text-gray-600">
+          <summary className="cursor-pointer font-semibold text-emerald-800 select-none">Sheet format</summary>
+          <div className="mt-2 space-y-2">
+            <div className="overflow-x-auto rounded-lg border border-emerald-100 bg-white">
+              <table className="w-full text-[11px]">
+                <thead className="bg-emerald-50 text-emerald-900">
+                  <tr>{["Keyword", "Search Volume", "Search Intent", "Landing URL", "Sep'26", "Oct'26", "Nov'26"].map(h => <th key={h} className="px-2 py-1.5 text-left font-semibold whitespace-nowrap">{h}</th>)}</tr>
+                </thead>
+                <tbody className="text-gray-600">
+                  <tr className="border-t border-emerald-50"><td className="px-2 py-1">airport parking chicago</td><td className="px-2 py-1">2,400</td><td className="px-2 py-1">Transactional</td><td className="px-2 py-1">/chicago</td><td className="px-2 py-1">18</td><td className="px-2 py-1">12</td><td className="px-2 py-1">7</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <ul className="list-disc pl-4 space-y-0.5 text-gray-500">
+              <li>Only <b>Keyword</b> and at least one month column are required. Volume, Intent and Landing URL are optional.</li>
+              <li>Each month is its own column: <code>Sep&apos;26</code>, <code>Oct 2026</code>, <code>2026-10</code> or just <code>Sep</code>, <code>Oct</code> all work.</li>
+              <li>Title or notes rows above the header row are fine. They are skipped.</li>
+              <li>Several tabs (e.g. <code>Non-Brand, Brand</code>) are merged, and each tab becomes a keyword group on the dashboard.</li>
+              <li>New month? Add a column and press Fetch Data. No re-mapping needed.</li>
+              <li>Leave a cell blank, or write <code>-</code> or <code>&gt;100</code>, when the keyword is not ranking.</li>
+              <li>Old months stay saved here even if you later delete their column from the sheet.</li>
+            </ul>
+          </div>
+        </details>
       </div>
 
       {status && (
@@ -397,50 +382,49 @@ function KeywordRankingsHistoryCard({ clientId, refreshKey }: { clientId: string
         </p>
       )}
 
-      <button type="button" onClick={handleSave} disabled={saving}
-        className="w-full bg-blue-600 text-white px-4 py-2 rounded-lg text-sm font-semibold hover:bg-blue-700 disabled:opacity-50 transition-colors">
-        {saving ? "Saving…" : `Save Rankings for ${monthLabel(month)}`}
-      </button>
-
-      {/* History */}
+      {/* Saved history */}
       {loadingHistory ? (
         <div className="text-xs text-gray-400 text-center py-2">Loading history…</div>
       ) : history.length > 0 ? (
         <div className="border border-gray-100 rounded-lg overflow-hidden">
-          <div className="bg-gray-50 px-3 py-2 text-xs font-semibold text-gray-500 uppercase tracking-wide">Saved Months</div>
+          <div className="bg-gray-50 px-3 py-2 text-xs font-semibold text-gray-500 uppercase tracking-wide flex justify-between">
+            <span>Saved Months</span><span className="normal-case font-medium">{history.length} month{history.length !== 1 ? "s" : ""}</span>
+          </div>
           {history.map((h, i) => {
             const isExp = expandedMonth === h.month
-            const detail = monthDetail[h.month]
+            const ranked = h.rows.filter(r => r.position !== null).length
             return (
               <div key={h.month} className={i < history.length - 1 ? "border-b border-gray-100" : ""}>
                 <div className="flex items-center justify-between px-3 py-2.5 text-sm">
-                  <button type="button" onClick={() => handleToggleMonth(h.month)}
+                  <button type="button" onClick={() => setExpandedMonth(isExp ? null : h.month)}
                     className="flex items-center gap-2 text-left hover:text-blue-600 transition-colors">
                     <span className={`text-gray-400 text-xs transition-transform ${isExp ? "rotate-90" : ""}`}>▶</span>
-                    <span className="font-medium text-gray-700">{monthLabel(h.month)}</span>
-                    <span className="text-xs text-gray-400">{h.count} keyword{h.count !== 1 ? "s" : ""}</span>
+                    <span className="font-medium text-gray-700">{kwMonthLabel(h.month)}</span>
+                    <span className="text-xs text-gray-400">{h.count} keywords · {ranked} ranking</span>
                   </button>
                   <button type="button" onClick={() => handleDelete(h.month)} disabled={deleting === h.month}
                     className="text-gray-300 hover:text-red-500 transition-colors text-xs">
                     {deleting === h.month ? "…" : "✕"}
                   </button>
                 </div>
-                {isExp && detail && (
-                  <div className="border-t border-gray-50 overflow-x-auto">
+                {isExp && (
+                  <div className="border-t border-gray-50 overflow-x-auto max-h-72 overflow-y-auto">
                     <table className="w-full text-xs">
-                      <thead className="bg-gray-50">
+                      <thead className="bg-gray-50 sticky top-0">
                         <tr>
                           <th className="text-left px-3 py-1.5 text-gray-500 font-medium">Keyword</th>
+                          <th className="text-right px-3 py-1.5 text-gray-500 font-medium">Volume</th>
+                          <th className="text-left px-3 py-1.5 text-gray-500 font-medium">Intent</th>
                           <th className="text-center px-3 py-1.5 text-gray-500 font-medium w-20">Position</th>
                         </tr>
                       </thead>
                       <tbody>
-                        {detail.map((kw, ki) => (
+                        {h.rows.map((kw, ki) => (
                           <tr key={ki} className="border-t border-gray-50">
                             <td className="px-3 py-1.5 text-gray-700">{kw.keyword}</td>
-                            <td className="px-3 py-1.5 text-center font-mono font-semibold text-blue-700">
-                              {kw.position ?? <span className="text-gray-400">—</span>}
-                            </td>
+                            <td className="px-3 py-1.5 text-right text-gray-500 tabular-nums">{kw.searchVolume?.toLocaleString() ?? "—"}</td>
+                            <td className="px-3 py-1.5 text-gray-500">{kw.searchIntent ?? "—"}</td>
+                            <td className="px-3 py-1.5 text-center font-mono font-semibold text-blue-700">{kw.position ?? <span className="text-gray-400">—</span>}</td>
                           </tr>
                         ))}
                       </tbody>
@@ -452,10 +436,50 @@ function KeywordRankingsHistoryCard({ clientId, refreshKey }: { clientId: string
           })}
         </div>
       ) : (
-        <div className="text-xs text-gray-400 text-center py-2 border border-dashed border-gray-200 rounded-lg">
-          No keyword history saved yet — add the first month above
+        <div className="text-xs text-gray-400 text-center py-3 border border-dashed border-gray-200 rounded-lg">
+          No ranking history yet. Link a sheet and press Fetch Data.
         </div>
       )}
+
+      {/* Manual fallback */}
+      <details className="border border-gray-100 rounded-lg">
+        <summary className="cursor-pointer px-3 py-2 text-xs font-semibold text-gray-500 select-none">Enter one month manually (without a sheet)</summary>
+        <div className="px-3 pb-3 space-y-3">
+          <div className="max-w-[200px]">
+            <label className="block text-xs font-semibold text-gray-600 mb-1">Month</label>
+            <input type="month" className="w-full border border-gray-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+              value={manualMonth} onChange={e => setManualMonth(e.target.value)} />
+          </div>
+          <div>
+            <div className="flex items-center justify-between mb-2">
+              <label className="text-xs font-semibold text-gray-600">Keywords &amp; Positions</label>
+              <span className="text-xs text-gray-400">Tip: paste two columns (keyword, position) into the first field</span>
+            </div>
+            <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+              {manualRows.map((row, i) => (
+                <div key={i} className="flex gap-2 items-center">
+                  <textarea rows={1}
+                    className="flex-1 border border-gray-200 rounded-lg px-2 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-blue-500 resize-none"
+                    placeholder="e.g. airport parking chicago" value={row.keyword}
+                    onChange={e => setManualRows(r => r.map((x, idx) => idx === i ? { ...x, keyword: e.target.value } : x))}
+                    onPaste={i === 0 ? handleManualPaste : undefined} />
+                  <input type="number" min="1" max="1000" placeholder="Rank" value={row.position}
+                    className="w-20 border border-gray-200 rounded-lg px-2 py-1.5 text-xs text-center focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    onChange={e => setManualRows(r => r.map((x, idx) => idx === i ? { ...x, position: e.target.value } : x))} />
+                  {manualRows.length > 1 && (
+                    <button type="button" onClick={() => setManualRows(r => r.filter((_, idx) => idx !== i))} className="text-gray-300 hover:text-red-500 text-xs transition-colors">✕</button>
+                  )}
+                </div>
+              ))}
+            </div>
+            <button type="button" onClick={() => setManualRows(r => [...r, { keyword: "", position: "" }])} className="mt-2 text-xs text-blue-600 hover:text-blue-800 font-medium">+ Add row</button>
+          </div>
+          <button type="button" onClick={handleManualSave} disabled={savingManual}
+            className="w-full bg-blue-600 text-white px-4 py-2 rounded-lg text-sm font-semibold hover:bg-blue-700 disabled:opacity-50 transition-colors">
+            {savingManual ? "Saving…" : `Save Rankings for ${kwMonthLabel(manualMonth)}`}
+          </button>
+        </div>
+      </details>
     </div>
   )
 }
@@ -464,6 +488,7 @@ function RankingConfigCard({ clientId, config, onSave, onHistorySaved }: { clien
   const [open, setOpen] = useState(false)
   const [savingHistory, setSavingHistory] = useState(false)
   const [historyMsg, setHistoryMsg] = useState<{ type: "ok" | "err"; msg: string } | null>(null)
+  const excelConfig = config?.type === "excel" ? config : null
   const [srcType, setSrcType] = useState<"excel" | "gsheet">("excel")
   const [headers, setHeaders] = useState<string[]>([])
   const [rawRows, setRawRows] = useState<string[][]>([])
@@ -653,24 +678,23 @@ function RankingConfigCard({ clientId, config, onSave, onHistorySaved }: { clien
       </div>
       <div className="flex-1 min-w-0">
         <div className="flex items-center gap-2 mb-1">
-          <p className="text-sm font-semibold text-gray-900">Keyword Rankings</p>
-          <span className={`text-xs px-2 py-0.5 rounded-full font-medium ${config ? "bg-emerald-100 text-emerald-700" : "bg-gray-200 text-gray-500"}`}>
-            {config ? "Connected" : "Not Connected"}
+          <p className="text-sm font-semibold text-gray-900">Upload Rankings from Excel / CSV</p>
+          <span className={`text-xs px-2 py-0.5 rounded-full font-medium ${excelConfig ? "bg-emerald-100 text-emerald-700" : "bg-gray-200 text-gray-500"}`}>
+            {excelConfig ? "In use" : "Optional"}
           </span>
         </div>
-        <p className="text-xs text-gray-500 mb-3">Import monthly keyword rankings from Excel/CSV or a public Google Sheet. Map columns once — dashboard updates on each import.</p>
+        <p className="text-xs text-gray-500 mb-3">Alternative to the Google Sheet above: upload a file once and every month column is added to the ranking history. Uploading replaces the linked sheet.</p>
 
-        {config && !open && (
+        {excelConfig && !open && (
           <div className="text-xs text-gray-600 bg-white rounded-lg border border-gray-200 p-3 mb-3">
             <div className="flex items-center gap-2 flex-wrap">
-              <span className="font-semibold">{config.type === "excel" ? "Excel / CSV" : "Google Sheets"}</span>
+              <span className="font-semibold">Excel / CSV</span>
               <span className="text-gray-300">•</span>
-              <span>{config.rowCount} keywords</span>
+              <span>{excelConfig.rowCount} keywords</span>
               <span className="text-gray-300">•</span>
-              <span>Updated {config.updatedAt}</span>
+              <span>Updated {excelConfig.updatedAt}</span>
             </div>
-            {config.type === "gsheet" && <p className="text-gray-400 mt-1 truncate">Sheet: {config.gsheetUrl}</p>}
-            <p className="text-gray-400 mt-0.5">Columns: {config.mapping.keyword} → Prev: {fmtColLabel(config.mapping.prevRank)} → Current: {fmtColLabel(config.mapping.currentRank)}</p>
+            {excelConfig.mapping && <p className="text-gray-400 mt-0.5">Columns: {excelConfig.mapping.keyword} → Prev: {fmtColLabel(excelConfig.mapping.prevRank ?? "")} → Current: {fmtColLabel(excelConfig.mapping.currentRank ?? "")}</p>}
           </div>
         )}
 
@@ -683,7 +707,7 @@ function RankingConfigCard({ clientId, config, onSave, onHistorySaved }: { clien
         {!open ? (
           <button type="button" onClick={() => setOpen(true)}
             className="text-xs bg-white border border-gray-200 text-gray-700 px-3 py-1.5 rounded-lg hover:bg-gray-50 transition-colors font-medium">
-            {config ? "Reconfigure" : "Configure Rankings"}
+            {excelConfig ? "Upload new file" : "Upload Excel / CSV"}
           </button>
         ) : (
           <div className="bg-white rounded-xl border border-gray-200 p-4 space-y-4">
@@ -691,7 +715,7 @@ function RankingConfigCard({ clientId, config, onSave, onHistorySaved }: { clien
             <div>
               <p className="text-xs font-semibold text-gray-700 mb-2">Data Source</p>
               <div className="flex gap-2">
-                {(["excel", "gsheet"] as const).map(t => (
+                {(["excel"] as const).map(t => (
                   <button key={t} type="button" onClick={() => { setSrcType(t); setHeaders([]); setRawRows([]) }}
                     className={`flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg border font-medium transition-all ${srcType === t ? "bg-blue-600 text-white border-blue-600" : "text-gray-600 border-gray-200 hover:bg-gray-50"}`}>
                     {t === "excel" ? "📄 Excel / CSV" : "🔗 Google Sheets"}
@@ -1179,11 +1203,12 @@ export default function ClientDetailPage() {
               </div>
             </div>
 
+            <KeywordRankingsCard clientId={id} slug={client?.slug ?? ""} config={form.rankingConfig} refreshKey={kwHistoryKey}
+              onConfigChange={(cfg) => setForm(f => ({ ...f, rankingConfig: cfg }))} />
+
             <RankingConfigCard clientId={id} config={form.rankingConfig} onSave={(cfg) => setForm(f => ({ ...f, rankingConfig: cfg }))} onHistorySaved={() => setKwHistoryKey(k => k + 1)} />
 
             <BacklinksCard months={form.backlinkMonths} onSave={(months) => setForm(f => ({ ...f, backlinkMonths: months }))} />
-
-            <KeywordRankingsHistoryCard clientId={id} refreshKey={kwHistoryKey} />
 
             <div className="flex items-center justify-end pt-2">
               <button type="submit" disabled={saving}
