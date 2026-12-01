@@ -226,11 +226,53 @@ All dynamically populated from real channel data.
 
 ---
 
-## 7. Keywords Tab — Ranking History
+## 7. Keyword Rankings (Google Sheet → Fetch Data) — Rankings tab
 
-- Commit `3250c30` — keyword ranking history chart showing position over time
-- Lower position number = better ranking
-- SVG line chart per keyword
+Rebuilt Dec 2026 (commit `0c35d58`). One Google Sheet link per client, one **Fetch Data** button, full month-by-month history.
+
+### How the team uses it
+1. Admin → Clients → client → **Integrations** → **Keyword Rankings** card (first card under Search Console)
+2. Paste the Google Sheet link (shared "Anyone with the link → Viewer", or a "Publish to web" link)
+3. **Tab name(s)** optional: blank = auto-detect, or comma-separated e.g. `Non-Brand, Brand`
+4. **Connect & Fetch Data** → saves the link + imports every month. Each month after: add a month column in the sheet → **Fetch Data**
+5. Optional second card: **Upload Rankings from Excel / CSV** (Fara's uploader; also saves every month column to history). Uploading replaces the linked sheet.
+
+### Sheet format (headers auto-detected, column order free)
+`Keyword | Search Volume | Search Intent | Landing URL | Sep'26 | Oct'26 | Nov'26 …`
+- Only Keyword + 1 month column required
+- Title/notes rows above the header row are skipped; two-row header bands ("Ranking" over dates) are merged
+- Month headers: `Sep'26`, `Sep 2026`, `2026-09`, `28-Jan-25`, real date cells, or plain `Sep` / `Oct` / `Nov (1–25)` (year inferred: latest filled column = most recent such month not after today)
+- Blank / `-` / `NR` / `Not in 100` / `>100` = not ranking. Empty future month columns are ignored
+- Several tabs → merged; each tab name becomes a keyword **group** (filter on dashboard)
+- `Kewords` typo, `SemRush` under a "Search Volume" band, `1.2K` volumes, intent shorthand (I/C/T/N) all handled
+
+### Data flow
+- Reader downloads the whole workbook as **.xlsx** (`/export?format=xlsx` or `/pub?output=xlsx`) — NOT gviz CSV, which blanks text headers in numeric columns
+- `keyword_rankings` table stores per month: keyword, position, search_volume, search_intent, landing_url, segment (group). New columns are added automatically on first use (`ensureKeywordRankingColumns`) — no manual migration
+- Fetch Data replaces only the months present in the sheet (one transaction); months removed from the sheet stay in history
+- Client dashboard reads the sheet **live** on top of saved history (sheet edits show immediately; 8s timeout falls back to saved history)
+- Daily cron 06:00 UTC = Fetch Data for every active client with a sheet
+- **Built-in sheets:** KodaCars' sheet is wired in code by slug (`src/lib/built-in-sheets.ts`) — needs no admin setup; a sheet/Excel set in admin overrides it
+
+### Client Rankings tab (`KeywordRankingsPanel` in dashboard `page.tsx`)
+Month picker ("Showing X compared with Y") · KPI cards with deltas (Tracked, Avg position, Top 3, Top 10, 11–20, Improved, Declined, Not ranking — clickable filters) · month-by-month distribution stacked bars (click = switch month) · Biggest movers · "What Changed" insights · table with search, group + intent filters, sortable volume / position / change, month columns, New/Lost badges, trend sparkline, CSV export. Old Excel snapshot view only shows when a client has no history.
+
+### Key files (app/)
+| File | Role |
+|------|------|
+| `src/lib/gsheet-rankings.ts` | Workbook download + parsing (header/month/tab detection) |
+| `src/lib/month-header.ts` | Month header parsing (shared with admin page in browser) |
+| `src/lib/built-in-sheets.ts` | Built-in sheets by client slug |
+| `src/lib/keyword-rankings-sync.ts` | Fetch Data → DB (also used by cron) |
+| `src/lib/keyword-history.ts` | Saved history + live sheet merge (client APIs) |
+| `api/admin/clients/[id]/sync-keyword-rankings` | Fetch Data endpoint (saves link when given) |
+| `api/client/keyword-rankings` | History for the Rankings tab |
+| `api/client/rankings` | Latest vs previous month → health score |
+| `src/lib/gsheet-rankings.test.ts` | Parser tests (incl. Esprinto-style layouts) |
+
+### Client setups
+- **KodaCars:** built-in published sheet, tab `Sheet1`, months `July'26`… (works with no setup)
+- **e-Sprinto:** `eSPRINTO_Keyword_Report_Simple` as a Google Sheet, tabs `Non-Brand, Brand` (43 keywords, Sep–Nov 2026 at setup)
 
 ---
 
@@ -284,6 +326,8 @@ The **Leads button** in the dashboard tab bar is PROTECTED:
 | `97f5a1a` | main (app/) | Fix chart end label overflow at right edge |
 | `c12fa5d` | main (app/) | Merge two traffic tables into one client-friendly "Where Your Traffic Comes From" table |
 | `233a059` | main (app/) | Add hover crosshair + tooltip to Traffic Trend chart |
+| `9ba317c`–`72298f1` | main (app/) | Health score benchmark/Technical SEO updates (Ashish); ranking history kept across uploads, built-in KodaCars sheet, daily cron, history moved to bottom (Fara) |
+| `0c35d58` | main (app/) | Keyword rankings rebuilt: one sheet link + Fetch Data, multi-tab groups, auto-detected headers, volume/intent stored, month-compare panel (merged with Fara's work) |
 
 ---
 
@@ -311,6 +355,9 @@ Real data observed (as of Sept 2026):
 - [ ] Date range picker (currently fixed 30D/7D/90D toggle)
 - [ ] PDF export for traffic tab
 - [ ] Real per-day data in hover tooltip (currently uses simulated trend values)
+- [ ] Confirm first live Fetch Data for e-Sprinto (DB write path not yet exercised in production)
+- [ ] Pre-existing: 5 failing tests in `benchmarks.test.ts` (proration constants) and lint errors in the Excel upload card
+- [ ] Always `git fetch` before starting — others (Fara) push to `main` too
 
 ---
 
@@ -323,4 +370,4 @@ Real data observed (as of Sept 2026):
 
 ---
 
-*Last updated: 2026-09-18 — Hover crosshair tooltip, merged channel table, KPI-chart interaction all complete*
+*Last updated: 2026-12-01 — Keyword rankings rebuilt (Google Sheet link + Fetch Data, multi-tab, history compare panel); merged with Fara's ranking work*
