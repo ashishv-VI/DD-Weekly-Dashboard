@@ -46,6 +46,13 @@ interface ApiData {
 }
 interface OpportunityItem { title: string; desc: string; category: string; impact: "High" | "Medium" | "Low" | "Growth" }
 interface RankingRow { keyword: string; prevRank: number | null; currentRank: number | null; volume: number | null; url: string; location: string }
+interface KwHistory {
+  keywords: string[]
+  months: string[] // newest first, "YYYY-MM"
+  data: Record<string, Record<string, number | null>>
+  meta: Record<string, { volume: number | null; intent: string | null; url: string | null; segment?: string | null }>
+  lastUpdated: string | null
+}
 type TabKey = "overview" | "traffic" | "keywords" | "pages" | "ai" | "opportunities" | "engagement" | "health" | "rankings"
 
 // ─── Utilities ────────────────────────────────────────────────────────────────
@@ -774,6 +781,442 @@ function ExportBtn({ onClick }: { onClick: () => void }) {
   )
 }
 
+// ─── Keyword Rankings panel (monthly history synced from Google Sheet) ────────
+
+type RkFilter = "all" | "top3" | "top10" | "page2" | "improved" | "declined" | "new" | "lost" | "notranking"
+type RkStatus = "up" | "down" | "same" | "new" | "lost" | "none"
+
+const INTENT_STYLE: Record<string, string> = {
+  Informational: "bg-sky-50 text-sky-700 border-sky-100",
+  Commercial: "bg-amber-50 text-amber-700 border-amber-100",
+  Transactional: "bg-emerald-50 text-emerald-700 border-emerald-100",
+  Navigational: "bg-violet-50 text-violet-700 border-violet-100",
+  Local: "bg-pink-50 text-pink-700 border-pink-100",
+}
+
+const rkMonth = (m: string, style: "short" | "long" = "short") => {
+  const [y, mo] = m.split("-")
+  return new Date(parseInt(y), parseInt(mo) - 1, 1).toLocaleDateString("en-GB", style === "short" ? { month: "short", year: "2-digit" } : { month: "long", year: "numeric" })
+}
+
+const rkPosClass = (pos: number | null) =>
+  pos === null ? "text-slate-300" : pos <= 3 ? "bg-emerald-50 text-emerald-700" : pos <= 10 ? "bg-blue-50 text-blue-700" : pos <= 20 ? "bg-amber-50 text-amber-700" : "text-slate-500"
+
+function RankSparkline({ values }: { values: (number | null)[] }) {
+  const w = 72, h = 22, pad = 3
+  const nums = values.filter((v): v is number => v !== null)
+  if (nums.length < 2) return <span className="text-slate-300 text-xs">—</span>
+  const maxP = Math.max(10, ...nums)
+  const x = (i: number) => pad + (i / Math.max(values.length - 1, 1)) * (w - pad * 2)
+  const y = (p: number) => pad + ((p - 1) / (maxP - 1)) * (h - pad * 2)
+  let d = "", pen = false
+  values.forEach((v, i) => {
+    if (v === null) { pen = false; return }
+    d += `${pen ? "L" : "M"}${x(i).toFixed(1)},${y(v).toFixed(1)}`
+    pen = true
+  })
+  const first = nums[0], last = nums[nums.length - 1]
+  const color = last < first ? "#10B981" : last > first ? "#EF4444" : "#94A3B8"
+  let li = values.length - 1
+  while (values[li] === null) li--
+  return (
+    <svg width={w} height={h} className="overflow-visible" aria-label={`Position trend: ${values.map(v => v ?? "–").join(" → ")}`}>
+      <path d={d} fill="none" stroke={color} strokeWidth={1.5} strokeLinejoin="round" strokeLinecap="round" />
+      <circle cx={x(li)} cy={y(values[li] as number)} r={2.2} fill={color} />
+    </svg>
+  )
+}
+
+function RkDelta({ value, lowerIsBetter = false, decimals = 0 }: { value: number | null; lowerIsBetter?: boolean; decimals?: number }) {
+  if (value === null || Math.abs(value) < Math.pow(10, -decimals) / 2) return <span className="text-[11px] text-slate-400">no change</span>
+  const good = lowerIsBetter ? value < 0 : value > 0
+  return (
+    <span className={`text-[11px] font-semibold ${good ? "text-emerald-600" : "text-red-500"}`}>
+      {value > 0 ? "▲" : "▼"} {Math.abs(value).toFixed(decimals)}
+    </span>
+  )
+}
+
+function KeywordRankingsPanel({ history, brand, brandText }: { history: KwHistory; brand: string; brandText: string }) {
+  const { keywords, months, data, meta, lastUpdated } = history
+  const [curSel, setCurSel] = useState<string | null>(null)
+  const [prevSel, setPrevSel] = useState<string | null>(null)
+  const [filter, setFilterRaw] = useState<RkFilter>("all")
+  const [search, setSearchRaw] = useState("")
+  const [intent, setIntentRaw] = useState("all")
+  const [group, setGroupRaw] = useState("all")
+  const [sortBy, setSortBy] = useState<"keyword" | "volume" | "position" | "change">("position")
+  const [sortDir, setSortDir] = useState<"asc" | "desc">("asc")
+  const [page, setPage] = useState(0)
+  const [pageSize, setPageSize] = useState(25)
+
+  const setFilter = (f: RkFilter) => { setFilterRaw(f); setPage(0) }
+  const setSearch = (s: string) => { setSearchRaw(s); setPage(0) }
+  const setIntent = (s: string) => { setIntentRaw(s); setPage(0) }
+  const setGroup = (s: string) => { setGroupRaw(s); setPage(0) }
+
+  const chron = useMemo(() => [...months].sort(), [months])
+  const cur = curSel && months.includes(curSel) ? curSel : months[0]
+  const prev = prevSel && months.includes(prevSel) && prevSel !== cur ? prevSel : (chron.filter(m => m < cur).pop() ?? null)
+  const tableMonths = chron.filter(m => m <= cur).slice(-12)
+
+  const tracked = (kw: string, m: string | null) => !!m && !!data[kw] && m in data[kw]
+
+  const statsFor = (m: string | null) => {
+    if (!m) return null
+    const ps = keywords.filter(k => tracked(k, m)).map(k => data[k][m])
+    const r = ps.filter((v): v is number => v !== null)
+    return {
+      tracked: ps.length,
+      ranked: r.length,
+      top3: r.filter(v => v <= 3).length,
+      top10: r.filter(v => v <= 10).length,
+      top4to10: r.filter(v => v > 3 && v <= 10).length,
+      page2: r.filter(v => v > 10 && v <= 20).length,
+      beyond: r.filter(v => v > 20).length,
+      notRanking: ps.length - r.length,
+      avg: r.length ? r.reduce((s, v) => s + v, 0) / r.length : null,
+    }
+  }
+  const curStats = statsFor(cur)!
+  const prevStats = statsFor(prev)
+  const diff = (a: number | null | undefined, b: number | null | undefined) => (a === null || a === undefined || b === null || b === undefined) ? null : a - b
+
+  const rows = useMemo(() => keywords.filter(kw => tracked(kw, cur)).map(kw => {
+    const c = data[kw][cur]
+    const p = prev && tracked(kw, prev) ? data[kw][prev] : null
+    const change = c !== null && p !== null ? p - c : null
+    const status: RkStatus = !prev ? "none"
+      : c !== null && p === null ? "new"
+      : c === null && p !== null ? "lost"
+      : change === null ? "none" : change > 0 ? "up" : change < 0 ? "down" : "same"
+    return { kw, cur: c, prev: p, change, status, volume: meta[kw]?.volume ?? null, intent: meta[kw]?.intent ?? null, url: meta[kw]?.url ?? null, segment: meta[kw]?.segment ?? null }
+  }), [keywords, data, meta, cur, prev]) // eslint-disable-line react-hooks/exhaustive-deps
+  const groups = Array.from(new Set(rows.map(r => r.segment).filter((v): v is string => !!v))).sort()
+
+  const count = (s: RkStatus) => rows.filter(r => r.status === s).length
+  const improved = count("up"), declined = count("down"), newCount = count("new"), lostCount = count("lost")
+  const intents = Array.from(new Set(rows.map(r => r.intent).filter((v): v is string => !!v))).sort()
+  const hasVolume = rows.some(r => r.volume !== null)
+  const hasUrl = rows.some(r => !!r.url)
+
+  const filterFns: Record<RkFilter, (r: typeof rows[number]) => boolean> = {
+    all: () => true,
+    top3: r => r.cur !== null && r.cur <= 3,
+    top10: r => r.cur !== null && r.cur <= 10,
+    page2: r => r.cur !== null && r.cur > 10 && r.cur <= 20,
+    improved: r => r.status === "up",
+    declined: r => r.status === "down",
+    new: r => r.status === "new",
+    lost: r => r.status === "lost",
+    notranking: r => r.cur === null,
+  }
+  const q = search.trim().toLowerCase()
+  const filtered = rows
+    .filter(filterFns[filter])
+    .filter(r => intent === "all" || r.intent === intent)
+    .filter(r => group === "all" || r.segment === group)
+    .filter(r => !q || r.kw.toLowerCase().includes(q) || (r.url ?? "").toLowerCase().includes(q))
+  const nullsLast = (a: number | null, b: number | null, dir: number) => a === null && b === null ? 0 : a === null ? 1 : b === null ? -1 : (a - b) * dir
+  const sorted = [...filtered].sort((a, b) => {
+    const dir = sortDir === "asc" ? 1 : -1
+    if (sortBy === "keyword") return a.kw.localeCompare(b.kw) * dir
+    if (sortBy === "volume") return nullsLast(a.volume, b.volume, dir)
+    if (sortBy === "change") return nullsLast(a.change, b.change, -dir)
+    return nullsLast(a.cur, b.cur, dir)
+  })
+  const paged = sorted.slice(page * pageSize, (page + 1) * pageSize)
+  const handleSort = (col: typeof sortBy) => {
+    if (sortBy === col) setSortDir(d => d === "asc" ? "desc" : "asc")
+    else { setSortBy(col); setSortDir(col === "volume" ? "desc" : "asc") }
+    setPage(0)
+  }
+  const sortIcon = (col: typeof sortBy) => <span className={sortBy === col ? "text-blue-600" : "text-slate-300"}>{sortBy === col ? (sortDir === "asc" ? "↑" : "↓") : "↕"}</span>
+
+  const gainers = rows.filter(r => r.status === "up").sort((a, b) => (b.change ?? 0) - (a.change ?? 0)).slice(0, 5)
+  const losers = rows.filter(r => r.status === "down").sort((a, b) => (a.change ?? 0) - (b.change ?? 0)).slice(0, 5)
+
+  const insights: { text: string; type: "win" | "warn" | "info" }[] = []
+  if (prev) {
+    const enteredTop10 = rows.filter(r => r.cur !== null && r.cur <= 10 && (r.prev === null || r.prev > 10))
+    const leftTop10 = rows.filter(r => r.prev !== null && r.prev <= 10 && (r.cur === null || r.cur > 10))
+    if (improved > declined) insights.push({ type: "win", text: `${improved} keywords moved up and ${declined} moved down since ${rkMonth(prev, "long")}. Rankings are trending in the right direction.` })
+    else if (declined > improved) insights.push({ type: "warn", text: `${declined} keywords moved down and ${improved} moved up since ${rkMonth(prev, "long")}. Worth reviewing the pages behind the biggest drops.` })
+    if (enteredTop10.length) insights.push({ type: "win", text: `${enteredTop10.length} keyword${enteredTop10.length > 1 ? "s" : ""} reached page 1 this month: ${enteredTop10.slice(0, 3).map(r => `"${r.kw}"`).join(", ")}${enteredTop10.length > 3 ? "…" : ""}.` })
+    if (leftTop10.length) insights.push({ type: "warn", text: `${leftTop10.length} keyword${leftTop10.length > 1 ? "s" : ""} dropped off page 1: ${leftTop10.slice(0, 3).map(r => `"${r.kw}"`).join(", ")}${leftTop10.length > 3 ? "…" : ""}.` })
+  } else {
+    insights.push({ type: "info", text: "This is the first month of ranking data. Month-over-month comparison will appear once the next month is added to the sheet." })
+  }
+  const page2Best = rows.filter(r => r.cur !== null && r.cur > 10 && r.cur <= 20).sort((a, b) => (b.volume ?? 0) - (a.volume ?? 0))
+  if (page2Best.length) insights.push({ type: "info", text: `${page2Best.length} keyword${page2Best.length > 1 ? "s are" : " is"} on page 2 (positions 11–20) and closest to page 1${page2Best[0].volume ? `, led by "${page2Best[0].kw}" (${fmt(page2Best[0].volume)} searches/mo)` : ""}.` })
+
+  const chartMonths = chron.slice(-12)
+  const chartMax = Math.max(...chartMonths.map(m => statsFor(m)!.tracked), 1)
+  const buckets = [
+    { key: "top3", label: "Top 3", color: "#10B981" },
+    { key: "top4to10", label: "4–10", color: "#3B82F6" },
+    { key: "page2", label: "11–20", color: "#F59E0B" },
+    { key: "beyond", label: "21+", color: "#CBD5E1" },
+    { key: "notRanking", label: "Not ranking", color: "#F1F5F9" },
+  ] as const
+
+  const kpis: { label: string; value: string; sub: React.ReactNode; f?: RkFilter; color: string }[] = [
+    { label: "Keywords Tracked", value: String(curStats.tracked), sub: <span className="text-[11px] text-slate-400">{curStats.ranked} ranking</span>, f: "all", color: "#334155" },
+    { label: "Avg. Position", value: curStats.avg !== null ? curStats.avg.toFixed(1) : "—", sub: prevStats ? <RkDelta value={diff(curStats.avg, prevStats.avg)} lowerIsBetter decimals={1} /> : <span className="text-[11px] text-slate-400">ranked keywords</span>, color: "#334155" },
+    { label: "Top 3", value: String(curStats.top3), sub: prevStats ? <RkDelta value={diff(curStats.top3, prevStats.top3)} /> : null, f: "top3", color: "#10B981" },
+    { label: "Top 10", value: String(curStats.top10), sub: prevStats ? <RkDelta value={diff(curStats.top10, prevStats.top10)} /> : null, f: "top10", color: "#3B82F6" },
+    { label: "Page 2 (11–20)", value: String(curStats.page2), sub: <span className="text-[11px] text-slate-400">closest to page 1</span>, f: "page2", color: "#F59E0B" },
+    { label: "Improved", value: prev ? String(improved) : "—", sub: prev ? <span className="text-[11px] text-slate-400">+{newCount} new</span> : null, f: prev ? "improved" : undefined, color: "#10B981" },
+    { label: "Declined", value: prev ? String(declined) : "—", sub: prev ? <span className="text-[11px] text-slate-400">{lostCount} lost</span> : null, f: prev ? "declined" : undefined, color: "#EF4444" },
+    { label: "Not Ranking", value: String(curStats.notRanking), sub: <span className="text-[11px] text-slate-400">outside top 100</span>, f: "notranking", color: "#94A3B8" },
+  ]
+
+  const exportCsv = () => downloadCSV(`keyword-rankings-${cur}.csv`,
+    ["Keyword", "Group", "Search Intent", "Search Volume", "Landing URL", ...chron.map(m => rkMonth(m, "long")), prev ? `Change (${rkMonth(prev)} → ${rkMonth(cur)})` : "Change"],
+    sorted.map(r => [r.kw, r.segment ?? "", r.intent ?? "", r.volume ?? "", r.url ?? "", ...chron.map(m => data[r.kw]?.[m] ?? "-"), r.change ?? (r.status === "new" ? "new" : r.status === "lost" ? "lost" : "")]),
+  )
+
+  const statusCell = (r: typeof rows[number]) => {
+    if (r.status === "up") return <span className="text-emerald-600 font-bold">▲ {r.change}</span>
+    if (r.status === "down") return <span className="text-red-500 font-bold">▼ {Math.abs(r.change!)}</span>
+    if (r.status === "same") return <span className="text-slate-400">–</span>
+    if (r.status === "new") return <span className="text-[10px] font-bold uppercase tracking-wide text-emerald-700 bg-emerald-50 border border-emerald-100 px-1.5 py-0.5 rounded">New</span>
+    if (r.status === "lost") return <span className="text-[10px] font-bold uppercase tracking-wide text-red-600 bg-red-50 border border-red-100 px-1.5 py-0.5 rounded">Lost</span>
+    return <span className="text-slate-300">—</span>
+  }
+
+  return (
+    <div className="space-y-5">
+      {/* Header + month comparison */}
+      <div className="bg-white rounded-xl border border-slate-200 px-5 py-4 flex items-center justify-between flex-wrap gap-3">
+        <div>
+          <div className="text-sm font-semibold text-slate-900">Keyword Rankings</div>
+          <div className="text-xs text-slate-400 mt-0.5">
+            {curStats.tracked} keywords · {months.length} month{months.length !== 1 ? "s" : ""} of history
+            {lastUpdated && <> · Updated {new Date(lastUpdated).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" })}</>}
+          </div>
+        </div>
+        <div className="flex items-center gap-2 text-xs text-slate-500 flex-wrap">
+          <span>Showing</span>
+          <select value={cur} onChange={e => { setCurSel(e.target.value); setPrevSel(null); setPage(0) }}
+            className="border border-slate-200 rounded-lg px-2 py-1.5 text-xs font-semibold text-slate-800 bg-white focus:outline-none focus:ring-1 focus:ring-blue-500">
+            {months.map(m => <option key={m} value={m}>{rkMonth(m, "long")}</option>)}
+          </select>
+          {months.length > 1 && <>
+            <span>compared with</span>
+            <select value={prev ?? ""} onChange={e => { setPrevSel(e.target.value || null); setPage(0) }}
+              className="border border-slate-200 rounded-lg px-2 py-1.5 text-xs font-semibold text-slate-800 bg-white focus:outline-none focus:ring-1 focus:ring-blue-500">
+              {months.filter(m => m !== cur).map(m => <option key={m} value={m}>{rkMonth(m, "long")}</option>)}
+            </select>
+          </>}
+        </div>
+      </div>
+
+      {/* KPI cards */}
+      <div className="grid grid-cols-2 sm:grid-cols-4 xl:grid-cols-8 gap-3">
+        {kpis.map(k => {
+          const active = k.f && filter === k.f && k.f !== "all"
+          const Tag = k.f ? "button" : "div"
+          return (
+            <Tag key={k.label} {...(k.f ? { type: "button" as const, onClick: () => setFilter(filter === k.f ? "all" : k.f!) } : {})}
+              className={`bg-white rounded-xl border px-4 py-3 text-left transition-all ${k.f ? "hover:shadow-sm cursor-pointer" : ""}`}
+              style={active ? { borderColor: k.color, boxShadow: `0 0 0 1px ${k.color}` } : { borderColor: "#e2e8f0" }}>
+              <div className="text-[11px] font-medium text-slate-500 mb-1 truncate">{k.label}</div>
+              <div className="text-2xl font-bold leading-none tabular-nums" style={{ color: k.color }}>{k.value}</div>
+              <div className="mt-1.5 h-4">{k.sub}</div>
+            </Tag>
+          )
+        })}
+      </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-5 gap-4">
+        {/* Month-by-month visibility */}
+        <div className="bg-white rounded-xl border border-slate-200 p-5 lg:col-span-3">
+          <div className="flex items-start justify-between mb-4 gap-3 flex-wrap">
+            <div>
+              <div className="text-sm font-semibold text-slate-900">Month-by-Month Ranking Distribution</div>
+              <div className="text-xs text-slate-400 mt-0.5">Click a month to view it</div>
+            </div>
+            <div className="flex items-center gap-2.5 flex-wrap">
+              {buckets.map(b => (
+                <span key={b.key} className="flex items-center gap-1 text-[11px] text-slate-500">
+                  <span className="w-2.5 h-2.5 rounded-sm inline-block border border-slate-200" style={{ background: b.color }} />{b.label}
+                </span>
+              ))}
+            </div>
+          </div>
+          <div className="flex items-end gap-2 h-44">
+            {chartMonths.map(m => {
+              const s = statsFor(m)!
+              const selected = m === cur
+              return (
+                <button key={m} type="button" onClick={() => { setCurSel(m); setPrevSel(null); setPage(0) }}
+                  className="flex-1 min-w-0 h-full flex flex-col items-center justify-end group"
+                  title={`${rkMonth(m, "long")}: Top 3 ${s.top3} · 4–10 ${s.top4to10} · 11–20 ${s.page2} · 21+ ${s.beyond} · Not ranking ${s.notRanking}`}>
+                  <span className={`text-[11px] font-bold tabular-nums mb-1 ${selected ? "text-blue-700" : "text-slate-500"}`}>{s.top10}</span>
+                  <div className={`w-full max-w-[44px] flex flex-col-reverse rounded-md overflow-hidden transition-all ${selected ? "ring-2 ring-blue-500 ring-offset-1" : "opacity-80 group-hover:opacity-100"}`}
+                    style={{ height: `${(s.tracked / chartMax) * 100}%`, minHeight: 4 }}>
+                    {buckets.map(b => {
+                      const v = s[b.key]
+                      return v > 0 ? <div key={b.key} style={{ height: `${(v / s.tracked) * 100}%`, background: b.color }} /> : null
+                    })}
+                  </div>
+                  <span className={`text-[10px] mt-1.5 whitespace-nowrap ${selected ? "font-bold text-slate-800" : "text-slate-400"}`}>{rkMonth(m)}</span>
+                </button>
+              )
+            })}
+          </div>
+          <div className="text-[11px] text-slate-400 mt-2">Number above each bar = keywords in the top 10</div>
+        </div>
+
+        {/* Movers */}
+        <div className="bg-white rounded-xl border border-slate-200 p-5 lg:col-span-2">
+          <div className="text-sm font-semibold text-slate-900">Biggest Movers</div>
+          <div className="text-xs text-slate-400 mt-0.5 mb-3">{prev ? `${rkMonth(prev, "long")} → ${rkMonth(cur, "long")}` : "Needs two months of data"}</div>
+          {prev ? (
+            <div className="space-y-3">
+              {[{ title: "Moved up", list: gainers, up: true }, { title: "Moved down", list: losers, up: false }].map(g => (
+                <div key={g.title}>
+                  <div className={`text-[11px] font-semibold uppercase tracking-wide mb-1.5 ${g.up ? "text-emerald-600" : "text-red-500"}`}>{g.title}</div>
+                  {g.list.length === 0 ? <div className="text-xs text-slate-300 py-1">None</div> : g.list.map(r => (
+                    <div key={r.kw} className="flex items-center gap-2 py-1 text-xs">
+                      <span className="flex-1 truncate text-slate-700" title={r.kw}>{r.kw}</span>
+                      <span className="tabular-nums text-slate-400 shrink-0">{r.prev} → <span className="font-semibold text-slate-700">{r.cur}</span></span>
+                      <span className={`tabular-nums font-bold w-10 text-right shrink-0 ${g.up ? "text-emerald-600" : "text-red-500"}`}>{g.up ? "▲" : "▼"} {Math.abs(r.change!)}</span>
+                    </div>
+                  ))}
+                </div>
+              ))}
+            </div>
+          ) : (
+            <p className="text-xs text-slate-400 py-6 text-center">Add next month&apos;s rankings to the sheet to see movement.</p>
+          )}
+        </div>
+      </div>
+
+      {/* Insights */}
+      {insights.length > 0 && (
+        <div className="bg-white rounded-xl border border-slate-200 p-4 space-y-2">
+          <div className="text-sm font-semibold text-slate-900 mb-1">What Changed</div>
+          {insights.map((ins, i) => (
+            <div key={i} className={`px-3 py-2.5 rounded-lg text-xs leading-relaxed border ${ins.type === "win" ? "bg-emerald-50 text-emerald-800 border-emerald-100" : ins.type === "warn" ? "bg-amber-50 text-amber-800 border-amber-100" : "bg-blue-50 text-blue-800 border-blue-100"}`}>
+              {ins.text}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Table */}
+      <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
+        <div className="flex items-center justify-between px-5 py-3 border-b border-slate-100 flex-wrap gap-2">
+          <div className="flex items-center gap-1.5 flex-wrap">
+            {([
+              ["all", "All"], ["top3", "Top 3"], ["top10", "Top 10"], ["page2", "11–20"],
+              ...(prev ? [["improved", "▲ Improved"], ["declined", "▼ Declined"], ["new", "New"], ["lost", "Lost"]] : []),
+              ["notranking", "Not ranking"],
+            ] as [RkFilter, string][]).map(([key, label]) => (
+              <button key={key} type="button" onClick={() => setFilter(key)}
+                className="text-xs px-2.5 py-1 rounded-full border font-medium transition-all"
+                style={filter === key ? { background: brand, borderColor: brand, color: brandText } : { background: "white", borderColor: "#e2e8f0", color: "#64748b" }}>
+                {label}
+              </button>
+            ))}
+          </div>
+          <div className="flex items-center gap-2 flex-wrap">
+            <input value={search} onChange={e => setSearch(e.target.value)} placeholder="Search keyword…"
+              className="border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs w-40 focus:outline-none focus:ring-1 focus:ring-blue-500" />
+            {groups.length > 1 && (
+              <select value={group} onChange={e => setGroup(e.target.value)}
+                className="border border-slate-200 rounded-lg px-2 py-1.5 text-xs text-slate-600 bg-white focus:outline-none focus:ring-1 focus:ring-blue-500">
+                <option value="all">All groups</option>
+                {groups.map(g => <option key={g} value={g}>{g}</option>)}
+              </select>
+            )}
+            {intents.length > 0 && (
+              <select value={intent} onChange={e => setIntent(e.target.value)}
+                className="border border-slate-200 rounded-lg px-2 py-1.5 text-xs text-slate-600 bg-white focus:outline-none focus:ring-1 focus:ring-blue-500">
+                <option value="all">All intents</option>
+                {intents.map(i => <option key={i} value={i}>{i}</option>)}
+              </select>
+            )}
+            <span className="text-xs text-slate-400">{sorted.length} of {rows.length}</span>
+            <ExportBtn onClick={exportCsv} />
+          </div>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-xs">
+            <thead className="bg-slate-50 border-b border-slate-100">
+              <tr>
+                <th className="text-left px-4 py-2.5 font-semibold text-slate-600 min-w-[220px] sticky left-0 bg-slate-50 z-10 cursor-pointer select-none" onClick={() => handleSort("keyword")}>
+                  <span className="inline-flex items-center gap-1">Keyword {sortIcon("keyword")}</span>
+                </th>
+                {intents.length > 0 && <th className="text-left px-3 py-2.5 font-semibold text-slate-600">Intent</th>}
+                {hasVolume && (
+                  <th className="text-right px-3 py-2.5 font-semibold text-slate-600 cursor-pointer select-none whitespace-nowrap" onClick={() => handleSort("volume")}>
+                    <span className="inline-flex items-center gap-1">Volume {sortIcon("volume")}</span>
+                  </th>
+                )}
+                {tableMonths.map(m => (
+                  <th key={m} className={`text-center px-2.5 py-2.5 font-semibold whitespace-nowrap min-w-[64px] ${m === cur ? "text-slate-900 bg-blue-50/70 cursor-pointer select-none" : m === prev ? "text-slate-700" : "text-slate-400"}`}
+                    onClick={m === cur ? () => handleSort("position") : undefined}>
+                    <span className="inline-flex items-center gap-1">{rkMonth(m)}{m === cur && sortIcon("position")}</span>
+                  </th>
+                ))}
+                {prev && (
+                  <th className="text-center px-3 py-2.5 font-semibold text-slate-600 cursor-pointer select-none whitespace-nowrap" onClick={() => handleSort("change")}>
+                    <span className="inline-flex items-center gap-1">Change {sortIcon("change")}</span>
+                  </th>
+                )}
+                <th className="text-center px-3 py-2.5 font-semibold text-slate-600">Trend</th>
+              </tr>
+            </thead>
+            <tbody>
+              {paged.length === 0 ? (
+                <tr><td colSpan={20} className="px-4 py-10 text-center text-slate-400">No keywords match these filters.</td></tr>
+              ) : paged.map((r, i) => (
+                <tr key={r.kw} className={`border-t border-slate-50 hover:bg-slate-50 transition-colors ${i % 2 ? "bg-[#fbfcfd]" : "bg-white"}`}>
+                  <td className="px-4 py-2 sticky left-0 z-10 bg-inherit max-w-[280px]">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="font-medium text-slate-800 truncate" title={r.kw}>{r.kw}</span>
+                      {groups.length > 1 && r.segment && <span className="shrink-0 text-[10px] px-1.5 py-px rounded bg-slate-100 text-slate-500 font-medium">{r.segment}</span>}
+                    </div>
+                    {hasUrl && r.url && <div className="text-[11px] text-slate-400 truncate" title={r.url}>{formatPageUrl(r.url)}</div>}
+                  </td>
+                  {intents.length > 0 && (
+                    <td className="px-3 py-2">
+                      {r.intent ? <span className={`text-[10px] px-1.5 py-0.5 rounded border font-semibold whitespace-nowrap ${INTENT_STYLE[r.intent] ?? "bg-slate-50 text-slate-600 border-slate-200"}`}>{r.intent}</span> : <span className="text-slate-300">—</span>}
+                    </td>
+                  )}
+                  {hasVolume && <td className="px-3 py-2 text-right tabular-nums text-slate-600">{r.volume !== null ? fmt(r.volume) : <span className="text-slate-300">—</span>}</td>}
+                  {tableMonths.map(m => {
+                    const pos = tracked(r.kw, m) ? data[r.kw][m] : null
+                    return (
+                      <td key={m} className={`px-2.5 py-2 text-center tabular-nums ${m === cur ? "bg-blue-50/40" : ""}`}>
+                        {pos !== null
+                          ? <span className={`inline-flex items-center justify-center min-w-[2rem] h-6 px-1.5 rounded-md font-bold ${rkPosClass(pos)}`}>{pos}</span>
+                          : <span className="text-slate-300">—</span>}
+                      </td>
+                    )
+                  })}
+                  {prev && <td className="px-3 py-2 text-center tabular-nums">{statusCell(r)}</td>}
+                  <td className="px-3 py-2 text-center"><RankSparkline values={tableMonths.map(m => tracked(r.kw, m) ? data[r.kw][m] : null)} /></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        <div className="px-5 pb-4">
+          <Paginator page={page} pageSize={pageSize} total={sorted.length} onPage={setPage} onPageSize={setPageSize} />
+        </div>
+        <div className="px-5 py-3 bg-slate-50 border-t border-slate-100 text-[11px] text-slate-400">
+          Lower number = higher on Google · ▲ moved up · ▼ moved down · New = started ranking · Lost = dropped out of the tracked range · — = not ranking
+        </div>
+      </div>
+    </div>
+  )
+}
+
 type OppStatus = "todo" | "in_progress" | "done"
 
 function OpportunityCard({ item, priority, status, onStatusChange }: {
@@ -1340,7 +1783,7 @@ export default function ClientDashboard() {
   const [rankFilter, setRankFilter] = useState<"all" | "top3" | "top10" | "top20" | "improved" | "declined" | "quickwin">("all")
   const [trafficPeriod, setTrafficPeriod] = useState<"7D" | "30D" | "90D">("30D")
   // Keyword ranking history (from database)
-  const [kwHistory, setKwHistory] = useState<{ keywords: string[]; months: string[]; data: Record<string, Record<string, number | null>> } | null>(null)
+  const [kwHistory, setKwHistory] = useState<KwHistory | null>(null)
   const [kwHistoryLoading, setKwHistoryLoading] = useState(false)
 
   useEffect(() => {
@@ -1557,8 +2000,8 @@ export default function ClientDashboard() {
     setKwHistoryLoading(true)
     fetch("/api/client/keyword-rankings")
       .then(r => r.json())
-      .then(d => setKwHistory({ keywords: d.keywords ?? [], months: d.months ?? [], data: d.data ?? {} }))
-      .catch(() => setKwHistory({ keywords: [], months: [], data: {} }))
+      .then(d => setKwHistory({ keywords: d.keywords ?? [], months: d.months ?? [], data: d.data ?? {}, meta: d.meta ?? {}, lastUpdated: d.lastUpdated ?? null }))
+      .catch(() => setKwHistory({ keywords: [], months: [], data: {}, meta: {}, lastUpdated: null }))
       .finally(() => setKwHistoryLoading(false))
   }
 
@@ -3297,142 +3740,14 @@ export default function ClientDashboard() {
             {activeTab === "rankings" && (
               <div className="space-y-5 anim-card">
 
-                {/* ── Keyword Ranking History (database) — always visible ── */}
                 {kwHistoryLoading ? (
                   <div className="bg-white rounded-xl border border-slate-200 px-5 py-8 flex items-center justify-center gap-3">
                     <div className="w-5 h-5 border-2 border-slate-200 border-t-blue-600 rounded-full animate-spin shrink-0" />
                     <span className="text-sm text-slate-400">Loading ranking history…</span>
                   </div>
-                ) : kwHistory && kwHistory.months.length > 0 ? (() => {
-                  const { keywords, months, data } = kwHistory
-                  const kwMonthLabel = (m: string) => {
-                    const [y, mo] = m.split("-")
-                    return new Date(parseInt(y), parseInt(mo) - 1, 1).toLocaleDateString("en-GB", { month: "short", year: "numeric" })
-                  }
-                  const kwPosColor = (pos: number | null | undefined): string => {
-                    if (pos === null || pos === undefined) return "text-slate-300"
-                    if (pos <= 3) return "text-green-700"
-                    if (pos <= 10) return "text-blue-700"
-                    if (pos <= 20) return "text-amber-700"
-                    return "text-slate-500"
-                  }
-                  const kwPosBg = (pos: number | null | undefined): string => {
-                    if (pos === null || pos === undefined) return ""
-                    if (pos <= 3) return "bg-green-50"
-                    if (pos <= 10) return "bg-blue-50"
-                    if (pos <= 20) return "bg-amber-50"
-                    return ""
-                  }
-                  const kwGetDelta = (kw: string): number | null => {
-                    if (months.length < 2) return null
-                    const curr = data[kw]?.[months[0]] ?? null
-                    const prev = data[kw]?.[months[1]] ?? null
-                    if (curr === null || prev === null) return null
-                    return curr - prev // negative = moved up = good
-                  }
-                  // Summary stats
-                  const improved = keywords.filter(kw => { const d = kwGetDelta(kw); return d !== null && d < 0 }).length
-                  const declined = keywords.filter(kw => { const d = kwGetDelta(kw); return d !== null && d > 0 }).length
-                  const top10Count = months.length > 0
-                    ? keywords.filter(kw => { const p = data[kw]?.[months[0]] ?? null; return p !== null && p <= 10 }).length
-                    : 0
-
-                  return (
-                    <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
-                      {/* Header */}
-                      <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between flex-wrap gap-3">
-                        <div>
-                          <div className="flex items-center gap-2">
-                            <div className="text-sm font-semibold text-slate-900">Keyword Ranking History</div>
-                            <span className="text-xs bg-blue-50 text-blue-700 border border-blue-100 px-2 py-0.5 rounded-full font-semibold">
-                              {months.length} month{months.length !== 1 ? "s" : ""}
-                            </span>
-                          </div>
-                          <div className="text-xs text-slate-400 mt-0.5">{keywords.length} keywords tracked — updated automatically each month</div>
-                        </div>
-                        {/* Mini stats */}
-                        <div className="flex items-center gap-4">
-                          <div className="text-center">
-                            <div className="text-base font-bold text-blue-700">{top10Count}</div>
-                            <div className="text-xs text-slate-400">Top 10</div>
-                          </div>
-                          {months.length >= 2 && <>
-                            <div className="text-center">
-                              <div className="text-base font-bold text-green-600">{improved}</div>
-                              <div className="text-xs text-slate-400">Improved</div>
-                            </div>
-                            <div className="text-center">
-                              <div className="text-base font-bold text-red-500">{declined}</div>
-                              <div className="text-xs text-slate-400">Declined</div>
-                            </div>
-                          </>}
-                          <div className="flex items-center gap-2 text-xs text-slate-400 border-l border-slate-100 pl-4">
-                            <span className="flex items-center gap-1"><span className="w-2 h-2 rounded-full bg-green-500 inline-block" /> Top 3</span>
-                            <span className="flex items-center gap-1"><span className="w-2 h-2 rounded-full bg-blue-500 inline-block" /> Top 10</span>
-                            <span className="flex items-center gap-1"><span className="w-2 h-2 rounded-full bg-amber-500 inline-block" /> Top 20</span>
-                          </div>
-                        </div>
-                      </div>
-
-                      {/* Table */}
-                      <div className="overflow-x-auto">
-                        <table className="w-full text-xs">
-                          <thead className="bg-slate-50 border-b border-slate-100">
-                            <tr>
-                              <th className="text-left px-4 py-3 font-semibold text-slate-600 min-w-[200px] sticky left-0 bg-slate-50 z-10 border-r border-slate-100">Keyword</th>
-                              {months.map(m => (
-                                <th key={m} className="text-center px-3 py-3 font-semibold text-slate-600 whitespace-nowrap min-w-[80px]">{kwMonthLabel(m)}</th>
-                              ))}
-                              {months.length >= 2 && <th className="text-center px-3 py-3 font-semibold text-slate-500 whitespace-nowrap min-w-[72px] bg-slate-100/60">Change</th>}
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {keywords.map((kw, ki) => {
-                              const delta = kwGetDelta(kw)
-                              return (
-                                <tr key={kw} className={`border-t border-slate-50 hover:bg-slate-50/70 transition-colors ${ki % 2 === 1 ? "bg-slate-50/30" : ""}`}>
-                                  <td className="px-4 py-2.5 font-medium text-slate-800 sticky left-0 bg-inherit z-10 max-w-[220px] truncate border-r border-slate-100" title={kw}>{kw}</td>
-                                  {months.map(m => {
-                                    const pos = data[kw]?.[m] ?? null
-                                    return (
-                                      <td key={m} className={`px-3 py-2.5 text-center tabular-nums font-bold ${kwPosBg(pos)} ${kwPosColor(pos)}`}>
-                                        {pos !== null ? `#${pos}` : <span className="text-slate-300 font-normal">—</span>}
-                                      </td>
-                                    )
-                                  })}
-                                  {months.length >= 2 && (
-                                    <td className="px-3 py-2.5 text-center tabular-nums font-semibold bg-slate-50/60">
-                                      {delta === null ? (
-                                        <span className="text-slate-300">—</span>
-                                      ) : delta < 0 ? (
-                                        <span className="text-green-600 font-bold">↑ {Math.abs(delta)}</span>
-                                      ) : delta > 0 ? (
-                                        <span className="text-red-500 font-bold">↓ {delta}</span>
-                                      ) : (
-                                        <span className="text-slate-400">→ 0</span>
-                                      )}
-                                    </td>
-                                  )}
-                                </tr>
-                              )
-                            })}
-                          </tbody>
-                        </table>
-                      </div>
-
-                      {/* Footer */}
-                      <div className="px-5 py-3 bg-slate-50 border-t border-slate-100 flex items-center justify-between">
-                        <p className="text-xs text-slate-400">
-                          ↑ = position improved (moved higher in Google) &nbsp;·&nbsp; ↓ = position declined &nbsp;·&nbsp; # = Google ranking position
-                        </p>
-                        <p className="text-xs text-slate-300">Updated monthly by Damco Digital</p>
-                      </div>
-                    </div>
-                  )
-                })() : null}
-
-                {/* ── Live Rankings (Excel / Sheets import) ── */}
-                {rankingsLoading ? (
+                ) : kwHistory && kwHistory.months.length > 0 ? (
+                  <KeywordRankingsPanel history={kwHistory} brand={brand} brandText={brandText} />
+                ) : rankingsLoading ? (
                   <div className="flex items-center justify-center py-16">
                     <div className="w-6 h-6 border-2 border-t-transparent rounded-full animate-spin" style={{ borderColor: `${brand} transparent transparent transparent` }} />
                   </div>

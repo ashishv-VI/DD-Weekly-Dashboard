@@ -5,6 +5,7 @@ import { authOptions } from "@/auth"
 import { db } from "@/lib/db"
 import { keywordRankings, clients } from "@/lib/db/schema"
 import { eq, and } from "drizzle-orm"
+import { ensureKeywordRankingColumns } from "@/lib/keyword-rankings-sync"
 
 // ─── GET — list all months with their keyword counts ─────────────────────────
 
@@ -13,6 +14,7 @@ export async function GET(req: Request, { params }: { params: Promise<{ id: stri
   if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 })
 
   const { id } = await params
+  await ensureKeywordRankingColumns()
 
   // Verify client exists
   const [client] = await db.select({ id: clients.id }).from(clients).where(eq(clients.id, id)).limit(1)
@@ -51,6 +53,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
   const [client] = await db.select({ id: clients.id }).from(clients).where(eq(clients.id, id)).limit(1)
   if (!client) return NextResponse.json({ error: "Client not found" }, { status: 404 })
 
+  await ensureKeywordRankingColumns()
   const body = await req.json()
   const { month, rankings } = body as { month: string; rankings: { keyword: string; position: number | null }[] }
 
