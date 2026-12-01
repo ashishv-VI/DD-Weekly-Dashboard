@@ -942,6 +942,11 @@ function KeywordRankingsPanel({ history, brand, brandText }: { history: KwHistor
     if (sortBy === "change") return nullsLast(a.change, b.change, -dir)
     return nullsLast(a.cur, b.cur, dir)
   })
+  const comparisonRows = [...rows].sort((a, b) => {
+    if (a.cur === null) return b.cur === null ? 0 : 1
+    if (b.cur === null) return -1
+    return a.cur - b.cur
+  })
   const paged = sorted.slice(page * pageSize, (page + 1) * pageSize)
   const handleSort = (col: typeof sortBy) => {
     if (sortBy === col) setSortDir(d => d === "asc" ? "desc" : "asc")
@@ -1122,6 +1127,49 @@ function KeywordRankingsPanel({ history, brand, brandText }: { history: KwHistor
           ))}
         </div>
       )}
+
+      <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between flex-wrap gap-2">
+          <div className="text-sm font-semibold text-slate-900">Keyword Rankings</div>
+          <div className="text-xs text-slate-400">
+            {prev ? `${rkMonth(prev, "long")} compared with ${rkMonth(cur, "long")}` : `Current rankings for ${rkMonth(cur, "long")}`}
+          </div>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full text-xs">
+            <thead className="bg-slate-50 border-b border-slate-100">
+              <tr>
+                <th className="text-left px-4 py-2.5 font-semibold text-slate-600 min-w-[220px]">Keyword</th>
+                {hasUrl && <th className="text-left px-3 py-2.5 font-semibold text-slate-600">Landing Page</th>}
+                {hasVolume && <th className="text-right px-3 py-2.5 font-semibold text-slate-600">Volume</th>}
+                <th className="text-center px-3 py-2.5 font-semibold text-slate-600 whitespace-nowrap">
+                  {prev ? rkMonth(prev, "long") : "Previous Month"}
+                </th>
+                <th className="text-center px-3 py-2.5 font-semibold text-slate-600 whitespace-nowrap">{rkMonth(cur, "long")}</th>
+                <th className="text-center px-3 py-2.5 font-semibold text-slate-600">Change</th>
+              </tr>
+            </thead>
+            <tbody>
+              {comparisonRows.length === 0 ? (
+                <tr><td colSpan={4 + (hasUrl ? 1 : 0) + (hasVolume ? 1 : 0)} className="px-4 py-10 text-center text-slate-400">No keyword rankings are available for this month.</td></tr>
+              ) : comparisonRows.map((r, i) => (
+                <tr key={r.kw} className={`border-t border-slate-50 hover:bg-slate-50 transition-colors ${i % 2 ? "bg-[#fbfcfd]" : "bg-white"}`}>
+                  <td className="px-4 py-2.5 font-medium text-slate-800">{r.kw}</td>
+                  {hasUrl && <td className="px-3 py-2.5 max-w-[220px] truncate text-slate-500" title={r.url ?? ""}>{r.url ? formatPageUrl(r.url) : <span className="text-slate-300">—</span>}</td>}
+                  {hasVolume && <td className="px-3 py-2.5 text-right tabular-nums text-slate-600">{r.volume !== null ? fmt(r.volume) : <span className="text-slate-300">—</span>}</td>}
+                  <td className="px-3 py-2.5 text-center tabular-nums">
+                    {r.prev !== null ? <span className={`inline-flex items-center justify-center min-w-[2rem] h-6 px-1.5 rounded-md font-bold ${rkPosClass(r.prev)}`}>#{r.prev}</span> : <span className="text-slate-300">—</span>}
+                  </td>
+                  <td className="px-3 py-2.5 text-center tabular-nums">
+                    {r.cur !== null ? <span className={`inline-flex items-center justify-center min-w-[2rem] h-6 px-1.5 rounded-md font-bold ${rkPosClass(r.cur)}`}>#{r.cur}</span> : <span className="text-slate-300">—</span>}
+                  </td>
+                  <td className="px-3 py-2.5 text-center tabular-nums">{statusCell(r)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
 
       {/* Table */}
       <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
