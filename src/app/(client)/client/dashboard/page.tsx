@@ -4,6 +4,8 @@ import { useEffect, useState, useMemo, useRef } from "react"
 import { useRouter } from "next/navigation"
 import { DATE_PRESETS } from "@/lib/dateRange"
 import { calcWeeklyBenchmarks } from "@/lib/benchmarks"
+import { getBacklinkPeriod } from "@/lib/backlink-months"
+import { calculateKeywordRankingScore } from "@/lib/keyword-ranking-score"
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -45,7 +47,7 @@ interface ApiData {
   error?: string
 }
 interface OpportunityItem { title: string; desc: string; category: string; impact: "High" | "Medium" | "Low" | "Growth" }
-interface RankingRow { keyword: string; prevRank: number | null; currentRank: number | null; volume: number | null; url: string; location: string }
+interface RankingRow { keyword: string; prevRank: number | null; currentRank: number | null; baselineRank?: number | null; volume: number | null; url: string; location: string }
 interface KwHistory {
   keywords: string[]
   months: string[] // newest first, "YYYY-MM"
@@ -221,18 +223,11 @@ function calcHealthScore(gsc: GSCTotals | undefined, ga4: Partial<GA4Totals> | u
   comps.push({ label: "AI Visibility", value: aiTraffic?.total ?? 0, score: aiScore })
   weighted += aiScore * 12; totalWeight += 12
 
-  // Keyword rankings — core agency deliverable, highest weight
-  const withRanks = rankingRows.filter(r => r.currentRank !== null)
-  if (withRanks.length > 0) {
-    const top10Pct = (withRanks.filter(r => r.currentRank! <= 10).length / withRanks.length) * 100
-    const topScore = top10Pct >= 70 ? 100 : top10Pct >= 50 ? 80 : top10Pct >= 30 ? 60 : top10Pct >= 10 ? 40 : 20
-    const withPrev = withRanks.filter(r => r.prevRank !== null)
-    const improveScore = withPrev.length > 0
-      ? (() => { const pct = (withPrev.filter(r => r.currentRank! < r.prevRank!).length / withPrev.length) * 100; return pct >= 60 ? 100 : pct >= 40 ? 80 : pct >= 20 ? 60 : 40 })()
-      : 60
-    const rkScore = Math.round(topScore * 0.6 + improveScore * 0.4)
-    comps.push({ label: "Keyword Rankings", value: top10Pct, score: rkScore })
-    weighted += rkScore * 30; totalWeight += 30
+  // Keyword rankings — long-term improvement from the first recorded month.
+  const keywordScore = calculateKeywordRankingScore(rankingRows)
+  if (keywordScore) {
+    comps.push({ label: "Keyword Rankings", value: keywordScore.value, score: keywordScore.score })
+    weighted += keywordScore.score * 30; totalWeight += 30
   }
 
   // Backlinks — direct agency deliverable
@@ -1956,7 +1951,7 @@ export default function ClientDashboard() {
     Promise.all([
       fetch(`/api/client/data?startDate=${fmtDate(currStart)}&endDate=${fmtDate(currEnd)}`).then(r => r.json()),
       fetch(`/api/client/data?startDate=${fmtDate(prevStart)}&endDate=${fmtDate(prevEnd)}`).then(r => r.json()),
-      fetch("/api/client/rankings").then(r => r.json()).catch(() => ({ data: [], config: null })),
+      fetch(`/api/client/rankings?scoreMonth=${encodeURIComponent(currMonthKey)}`).then(r => r.json()).catch(() => ({ data: [], scoreData: [], config: null })),
       fetch("/api/client/backlinks").then(r => r.json()).catch(() => ({ months: [] })),
       fetch("/api/client/site-audit").then(r => r.json()).catch(() => null),
     ]).then(([currData, prevData, rankData, blData, auditData]) => {
@@ -1964,28 +1959,45 @@ export default function ClientDashboard() {
       const audit = auditData && !auditData.error ? auditData as SiteAuditResult : null
       if (audit) setSiteAudit(audit)
       const rnk = (rankData.data ?? []) as RankingRow[]
+      const scoreRankRows = (rankData.scoreData ?? rnk) as RankingRow[]
+      const previousScoreRankRows = (rankData.previousScoreData ?? rnk) as RankingRow[]
       if (rnk.length > 0) setRankings(rnk)
       if (rankData.config) setRankConfig(rankData.config)
 
-      // Backlinks for current and previous period
-      interface BlMonth { month: string; count: number }
-      const blMonths: BlMonth[] = blData.months ?? []
-      const currBL = blMonths.find((m: BlMonth) => m.month === currMonthKey)?.count ?? null
-      const prevBL = blMonths.find((m: BlMonth) => m.month === prevMonthKey)?.count ?? null
-      setBacklinks({ current: currBL, previous: prevBL, monthLabel })
+      // Use this month's backlink entry as soon as it is recorded, even while
+      // analytics are still using the previous full month for score stability.
+      const backlinkMonths = blData.months ?? []
+      const calendarMonthKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`
+      const previousCalendarMonth = new Date(now.getFullYear(), now.getMonth() - 1, 1)
+      const previousCalendarMonthKey = `${previousCalendarMonth.getFullYear()}-${String(previousCalendarMonth.getMonth() + 1).padStart(2, "0")}`
+      const useCalendarMonth = !customStart || !customEnd
+      const backlinkPeriod = getBacklinkPeriod(
+        backlinkMonths,
+        useCalendarMonth ? calendarMonthKey : currMonthKey,
+        useCalendarMonth ? previousCalendarMonthKey : prevMonthKey,
+        currMonthKey,
+        prevMonthKey,
+      )
+      const currBL = backlinkPeriod.current
+      const prevBL = backlinkPeriod.previous
+      const backlinkMonthLabel = backlinkPeriod.monthKey === currMonthKey
+        ? monthLabel
+        : new Date(Number(backlinkPeriod.monthKey.slice(0, 4)), Number(backlinkPeriod.monthKey.slice(5, 7)) - 1, 1)
+          .toLocaleDateString("en-GB", { month: "long", year: "numeric" })
+      setBacklinks({ current: currBL, previous: prevBL, monthLabel: backlinkMonthLabel })
 
       // Calculate score for selected period
       const cg = currData?.gsc?.totals as GSCTotals | undefined
       const cg4 = currData?.ga4?.totals as Partial<GA4Totals> | undefined
       const cai = currData?.aiTraffic as AITrafficData | null | undefined
       const blParam = currBL !== null ? { current: currBL, previous: prevBL } : undefined
-      const currH = calcHealthScore(cg, cg4, cai, rnk, blParam, audit)
+      const currH = calcHealthScore(cg, cg4, cai, scoreRankRows, blParam, audit)
 
       // Calculate score for previous period (for comparison badge)
       const pg = prevData?.gsc?.totals as GSCTotals | undefined
       const pg4 = prevData?.ga4?.totals as Partial<GA4Totals> | undefined
       const pai = prevData?.aiTraffic as AITrafficData | null | undefined
-      const prevH = calcHealthScore(pg, pg4, pai, rnk, undefined, audit)
+      const prevH = calcHealthScore(pg, pg4, pai, previousScoreRankRows, undefined, audit)
 
       const changeReason = getScoreChangeReason(currH.comps, prevH.comps)
 

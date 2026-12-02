@@ -7,7 +7,7 @@ import { clients } from "@/lib/db/schema"
 import { eq } from "drizzle-orm"
 import { getKeywordHistory } from "@/lib/keyword-history"
 
-interface RankingRow { keyword: string; prevRank: number | null; currentRank: number | null; volume: number | null; url: string; location: string }
+interface RankingRow { keyword: string; prevRank: number | null; currentRank: number | null; baselineRank?: number | null; volume: number | null; url: string; location: string }
 
 const monthLabel = (m: string) => {
   const [y, mo] = m.split("-")
@@ -19,7 +19,7 @@ const monthLabel = (m: string) => {
  * older rankings view. Built from ranking history (Google Sheet, live + saved); clients
  * that only have an old Excel snapshot without history fall back to that snapshot.
  */
-export async function GET() {
+export async function GET(req: Request) {
   const cookieStore = await cookies()
   const token = cookieStore.get(COOKIE_NAME)?.value
   if (!token) return NextResponse.json({ error: "Not authenticated" }, { status: 401 })
@@ -30,20 +30,39 @@ export async function GET() {
   const history = await getKeywordHistory(payload.sub)
 
   if (history.months.length > 0) {
-    const [curM, prevM] = history.months
-    const data: RankingRow[] = history.keywords
-      .filter(kw => curM in history.data[kw])
-      .map(kw => ({
-        keyword: kw,
-        currentRank: history.data[kw][curM],
-        prevRank: prevM ? (history.data[kw][prevM] ?? null) : null,
-        volume: history.meta[kw]?.volume ?? null,
-        url: history.meta[kw]?.url ?? "",
-        location: "",
-      }))
+    const requestedScoreMonth = new URL(req.url).searchParams.get("scoreMonth")
+    const validRequestedMonth = requestedScoreMonth && /^\d{4}-(0[1-9]|1[0-2])$/.test(requestedScoreMonth)
+    const requestedIndex = validRequestedMonth ? history.months.indexOf(requestedScoreMonth) : 0
+    const nearestOlderIndex = validRequestedMonth
+      ? history.months.findIndex(month => month < requestedScoreMonth)
+      : 0
+    const scoreMonthIndex = requestedIndex >= 0 ? requestedIndex : nearestOlderIndex
+
+    const rowsForMonth = (index: number): RankingRow[] => {
+      const currentMonth = history.months[index]
+      const previousMonth = history.months[index + 1]
+      const monthsThroughCurrent = history.months.slice(index).reverse()
+      return history.keywords
+        .filter(keyword => currentMonth in history.data[keyword])
+        .map(keyword => ({
+          keyword,
+          currentRank: history.data[keyword][currentMonth],
+          prevRank: previousMonth ? (history.data[keyword][previousMonth] ?? null) : null,
+          baselineRank: monthsThroughCurrent.map(month => history.data[keyword][month]).find(rank => rank !== null) ?? null,
+          volume: history.meta[keyword]?.volume ?? null,
+          url: history.meta[keyword]?.url ?? "",
+          location: "",
+        }))
+    }
+
+    const data = rowsForMonth(0)
     return NextResponse.json({
       data,
-      config: { mapping: { prevRank: prevM ? monthLabel(prevM) : "", currentRank: monthLabel(curM) } },
+      scoreData: scoreMonthIndex >= 0 ? rowsForMonth(scoreMonthIndex) : [],
+      previousScoreData: scoreMonthIndex >= 0 && scoreMonthIndex + 1 < history.months.length
+        ? rowsForMonth(scoreMonthIndex + 1)
+        : [],
+      config: { mapping: { prevRank: history.months[1] ? monthLabel(history.months[1]) : "", currentRank: monthLabel(history.months[0]) } },
     }, noCache)
   }
 
@@ -54,7 +73,7 @@ export async function GET() {
   try { if (client.notes) { const p = JSON.parse(client.notes); if (p?._v === 1) cfg = p.rankingConfig ?? null } } catch {}
 
   if (cfg?.type === "excel" && Array.isArray(cfg.data)) {
-    return NextResponse.json({ data: cfg.data, config: { mapping: cfg.mapping } }, noCache)
+    return NextResponse.json({ data: cfg.data, scoreData: cfg.data, previousScoreData: [], config: { mapping: cfg.mapping } }, noCache)
   }
   return NextResponse.json({ data: [], config: null }, noCache)
 }

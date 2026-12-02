@@ -67,30 +67,46 @@ function serializeNotes(industry: string, country: string, assignedTo: string, n
 
 // ─── Backlinks Card ───────────────────────────────────────────────────────────
 
-function BacklinksCard({ months, onSave }: { months: BacklinkMonth[]; onSave: (months: BacklinkMonth[]) => void }) {
+function BacklinksCard({ months, onSave }: { months: BacklinkMonth[]; onSave: (months: BacklinkMonth[]) => Promise<void> }) {
   const now = new Date()
   const defaultMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`
   const [inputMonth, setInputMonth] = useState(defaultMonth)
   const [inputCount, setInputCount] = useState("")
   const [saved, setSaved] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [saveError, setSaveError] = useState("")
 
   const monthLabel = (m: string) => {
     const [y, mo] = m.split("-")
     return new Date(parseInt(y), parseInt(mo) - 1, 1).toLocaleDateString("en-GB", { month: "long", year: "numeric" })
   }
 
-  const handleAdd = () => {
+  const saveMonths = async (newMonths: BacklinkMonth[]) => {
+    setSaving(true)
+    setSaveError("")
+    try {
+      await onSave(newMonths)
+      setInputCount("")
+      setSaved(true)
+      setTimeout(() => setSaved(false), 2000)
+    } catch (e) {
+      setSaveError(e instanceof Error ? e.message : "Could not save backlinks")
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const handleAdd = async () => {
     const count = parseInt(inputCount, 10)
     if (!inputMonth || isNaN(count) || count < 0) return
     const existing = months.filter(m => m.month !== inputMonth)
     const newMonths = [{ month: inputMonth, count }, ...existing].sort((a, b) => b.month.localeCompare(a.month))
-    onSave(newMonths)
-    setInputCount("")
-    setSaved(true)
-    setTimeout(() => setSaved(false), 2000)
+    await saveMonths(newMonths)
   }
 
-  const handleDelete = (month: string) => onSave(months.filter(m => m.month !== month))
+  const handleDelete = async (month: string) => {
+    await saveMonths(months.filter(m => m.month !== month))
+  }
 
   return (
     <div className="border border-gray-200 rounded-xl p-4 space-y-4">
@@ -115,13 +131,15 @@ function BacklinksCard({ months, onSave }: { months: BacklinkMonth[]; onSave: (m
           <input type="number" min="0" placeholder="e.g. 45"
             className="w-full border border-gray-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-purple-500"
             value={inputCount} onChange={e => setInputCount(e.target.value)}
-            onKeyDown={e => e.key === "Enter" && handleAdd()} />
+            onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); void handleAdd() } }} />
         </div>
-        <button type="button" onClick={handleAdd}
-          className="bg-purple-600 text-white px-4 py-2 rounded-lg text-sm font-semibold hover:bg-purple-700 transition-colors whitespace-nowrap">
-          {saved ? "✓ Saved" : "Add / Update"}
+        <button type="button" onClick={handleAdd} disabled={saving}
+          className="bg-purple-600 text-white px-4 py-2 rounded-lg text-sm font-semibold hover:bg-purple-700 disabled:opacity-50 transition-colors whitespace-nowrap">
+          {saving ? "Saving..." : saved ? "✓ Saved" : "Add / Update"}
         </button>
       </div>
+      {saveError && <p role="alert" className="text-xs text-red-600">{saveError}</p>}
+      <p className="text-xs text-gray-400">Backlink changes are saved immediately.</p>
 
       {months.length > 0 && (
         <div className="border border-gray-100 rounded-lg overflow-hidden">
@@ -139,7 +157,7 @@ function BacklinksCard({ months, onSave }: { months: BacklinkMonth[]; onSave: (m
                       {diff >= 0 ? `↑ +${diff}` : `↓ ${diff}`} vs prev
                     </span>
                   )}
-                  <button type="button" onClick={() => handleDelete(m.month)} className="text-gray-300 hover:text-red-500 transition-colors text-xs ml-1">✕</button>
+                  <button type="button" disabled={saving} onClick={() => { void handleDelete(m.month) }} className="text-gray-300 hover:text-red-500 disabled:opacity-50 transition-colors text-xs ml-1">✕</button>
                 </div>
               </div>
             )
@@ -890,6 +908,23 @@ export default function ClientDetailPage() {
     finally { setSaving(false) }
   }
 
+  const handleBacklinkSave = async (months: BacklinkMonth[]) => {
+    const res = await fetch(`/api/admin/clients/${id}/backlinks`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ months }),
+    })
+    if (!res.ok) {
+      let message = "Could not save backlinks"
+      try {
+        const body = await res.json()
+        if (typeof body.error === "string") message = body.error
+      } catch {}
+      throw new Error(message)
+    }
+    setForm(f => ({ ...f, backlinkMonths: months }))
+  }
+
   const handleUnlock = async () => {
     await fetch(`/api/admin/clients/${id}/unlock`, { method: "POST" })
     setForm(f => ({ ...f, status: "active" }))
@@ -1208,7 +1243,7 @@ export default function ClientDetailPage() {
 
             <RankingConfigCard clientId={id} config={form.rankingConfig} onSave={(cfg) => setForm(f => ({ ...f, rankingConfig: cfg }))} onHistorySaved={() => setKwHistoryKey(k => k + 1)} />
 
-            <BacklinksCard months={form.backlinkMonths} onSave={(months) => setForm(f => ({ ...f, backlinkMonths: months }))} />
+            <BacklinksCard months={form.backlinkMonths} onSave={handleBacklinkSave} />
 
             <div className="flex items-center justify-end pt-2">
               <button type="submit" disabled={saving}
