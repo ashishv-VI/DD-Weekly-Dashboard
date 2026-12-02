@@ -4,6 +4,8 @@ import { useEffect, useState, useMemo, useRef } from "react"
 import { useRouter } from "next/navigation"
 import { DATE_PRESETS } from "@/lib/dateRange"
 import { calcWeeklyBenchmarks } from "@/lib/benchmarks"
+import { getBacklinkPeriod } from "@/lib/backlink-months"
+import { calculateKeywordRankingScore } from "@/lib/keyword-ranking-score"
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -45,7 +47,7 @@ interface ApiData {
   error?: string
 }
 interface OpportunityItem { title: string; desc: string; category: string; impact: "High" | "Medium" | "Low" | "Growth" }
-interface RankingRow { keyword: string; prevRank: number | null; currentRank: number | null; volume: number | null; url: string; location: string }
+interface RankingRow { keyword: string; prevRank: number | null; currentRank: number | null; baselineRank?: number | null; volume: number | null; url: string; location: string }
 interface KwHistory {
   keywords: string[]
   months: string[] // newest first, "YYYY-MM"
@@ -226,18 +228,11 @@ function calcHealthScore(gsc: GSCTotals | undefined, ga4: Partial<GA4Totals> | u
     weighted += aiScore * 12; totalWeight += 12
   }
 
-  // Keyword rankings — core agency deliverable, highest weight
-  const withRanks = rankingRows.filter(r => r.currentRank !== null)
-  if (withRanks.length > 0) {
-    const top10Pct = (withRanks.filter(r => r.currentRank! <= 10).length / withRanks.length) * 100
-    const topScore = top10Pct >= 70 ? 100 : top10Pct >= 50 ? 80 : top10Pct >= 30 ? 60 : top10Pct >= 10 ? 40 : 20
-    const withPrev = withRanks.filter(r => r.prevRank !== null)
-    const improveScore = withPrev.length > 0
-      ? (() => { const pct = (withPrev.filter(r => r.currentRank! < r.prevRank!).length / withPrev.length) * 100; return pct >= 60 ? 100 : pct >= 40 ? 80 : pct >= 20 ? 60 : 40 })()
-      : 60
-    const rkScore = Math.round(topScore * 0.6 + improveScore * 0.4)
-    comps.push({ label: "Keyword Rankings", value: top10Pct, score: rkScore })
-    weighted += rkScore * 30; totalWeight += 30
+  // Keyword rankings — long-term improvement from the first recorded month.
+  const keywordScore = calculateKeywordRankingScore(rankingRows)
+  if (keywordScore) {
+    comps.push({ label: "Keyword Rankings", value: keywordScore.value, score: keywordScore.score })
+    weighted += keywordScore.score * 30; totalWeight += 30
   }
 
   // Backlinks — direct agency deliverable
@@ -816,7 +811,7 @@ function ExportBtn({ onClick }: { onClick: () => void }) {
 
 // ─── Keyword Rankings panel (monthly history synced from Google Sheet) ────────
 
-type RkFilter = "all" | "top3" | "top10" | "page2" | "improved" | "declined" | "new" | "lost" | "notranking"
+type RkFilter = "all" | "top3" | "top10" | "top20" | "page2" | "improved" | "declined" | "new" | "lost" | "notranking"
 type RkStatus = "up" | "down" | "same" | "new" | "lost" | "none"
 
 const INTENT_STYLE: Record<string, string> = {
@@ -857,16 +852,6 @@ function RankSparkline({ values }: { values: (number | null)[] }) {
       <path d={d} fill="none" stroke={color} strokeWidth={1.5} strokeLinejoin="round" strokeLinecap="round" />
       <circle cx={x(li)} cy={y(values[li] as number)} r={2.2} fill={color} />
     </svg>
-  )
-}
-
-function RkDelta({ value, lowerIsBetter = false, decimals = 0 }: { value: number | null; lowerIsBetter?: boolean; decimals?: number }) {
-  if (value === null || Math.abs(value) < Math.pow(10, -decimals) / 2) return <span className="text-[11px] text-slate-400">no change</span>
-  const good = lowerIsBetter ? value < 0 : value > 0
-  return (
-    <span className={`text-[11px] font-semibold ${good ? "text-emerald-600" : "text-red-500"}`}>
-      {value > 0 ? "▲" : "▼"} {Math.abs(value).toFixed(decimals)}
-    </span>
   )
 }
 
@@ -912,8 +897,6 @@ function KeywordRankingsPanel({ history, brand, brandText }: { history: KwHistor
     }
   }
   const curStats = statsFor(cur)!
-  const prevStats = statsFor(prev)
-  const diff = (a: number | null | undefined, b: number | null | undefined) => (a === null || a === undefined || b === null || b === undefined) ? null : a - b
 
   const rows = useMemo(() => keywords.filter(kw => tracked(kw, cur)).map(kw => {
     const c = data[kw][cur]
@@ -928,7 +911,7 @@ function KeywordRankingsPanel({ history, brand, brandText }: { history: KwHistor
   const groups = Array.from(new Set(rows.map(r => r.segment).filter((v): v is string => !!v))).sort()
 
   const count = (s: RkStatus) => rows.filter(r => r.status === s).length
-  const improved = count("up"), declined = count("down"), newCount = count("new"), lostCount = count("lost")
+  const improved = count("up"), declined = count("down")
   const intents = Array.from(new Set(rows.map(r => r.intent).filter((v): v is string => !!v))).sort()
   const hasVolume = rows.some(r => r.volume !== null)
   const hasUrl = rows.some(r => !!r.url)
@@ -937,6 +920,7 @@ function KeywordRankingsPanel({ history, brand, brandText }: { history: KwHistor
     all: () => true,
     top3: r => r.cur !== null && r.cur <= 3,
     top10: r => r.cur !== null && r.cur <= 10,
+    top20: r => r.cur !== null && r.cur <= 20,
     page2: r => r.cur !== null && r.cur > 10 && r.cur <= 20,
     improved: r => r.status === "up",
     declined: r => r.status === "down",
@@ -958,6 +942,11 @@ function KeywordRankingsPanel({ history, brand, brandText }: { history: KwHistor
     if (sortBy === "change") return nullsLast(a.change, b.change, -dir)
     return nullsLast(a.cur, b.cur, dir)
   })
+  const comparisonRows = [...rows].sort((a, b) => {
+    if (a.cur === null) return b.cur === null ? 0 : 1
+    if (b.cur === null) return -1
+    return a.cur - b.cur
+  })
   const paged = sorted.slice(page * pageSize, (page + 1) * pageSize)
   const handleSort = (col: typeof sortBy) => {
     if (sortBy === col) setSortDir(d => d === "asc" ? "desc" : "asc")
@@ -965,9 +954,6 @@ function KeywordRankingsPanel({ history, brand, brandText }: { history: KwHistor
     setPage(0)
   }
   const sortIcon = (col: typeof sortBy) => <span className={sortBy === col ? "text-blue-600" : "text-slate-300"}>{sortBy === col ? (sortDir === "asc" ? "↑" : "↓") : "↕"}</span>
-
-  const gainers = rows.filter(r => r.status === "up").sort((a, b) => (b.change ?? 0) - (a.change ?? 0)).slice(0, 5)
-  const losers = rows.filter(r => r.status === "down").sort((a, b) => (a.change ?? 0) - (b.change ?? 0)).slice(0, 5)
 
   const insights: { text: string; type: "win" | "warn" | "info" }[] = []
   if (prev) {
@@ -983,25 +969,35 @@ function KeywordRankingsPanel({ history, brand, brandText }: { history: KwHistor
   const page2Best = rows.filter(r => r.cur !== null && r.cur > 10 && r.cur <= 20).sort((a, b) => (b.volume ?? 0) - (a.volume ?? 0))
   if (page2Best.length) insights.push({ type: "info", text: `${page2Best.length} keyword${page2Best.length > 1 ? "s are" : " is"} on page 2 (positions 11–20) and closest to page 1${page2Best[0].volume ? `, led by "${page2Best[0].kw}" (${fmt(page2Best[0].volume)} searches/mo)` : ""}.` })
 
-  const chartMonths = chron.slice(-12)
-  const chartMax = Math.max(...chartMonths.map(m => statsFor(m)!.tracked), 1)
-  const buckets = [
-    { key: "top3", label: "Top 3", color: "#10B981" },
-    { key: "top4to10", label: "4–10", color: "#3B82F6" },
-    { key: "page2", label: "11–20", color: "#F59E0B" },
-    { key: "beyond", label: "21+", color: "#CBD5E1" },
-    { key: "notRanking", label: "Not ranking", color: "#F1F5F9" },
-  ] as const
+  const top20 = curStats.top3 + curStats.top4to10 + curStats.page2
+  const quickWins = rows
+    .filter(r => r.cur !== null && r.cur > 10 && r.cur <= 20)
+    .sort((a, b) => (b.volume ?? 0) - (a.volume ?? 0))
+  const previousRankedCount = prev ? keywords.filter(kw => tracked(kw, prev) && data[kw][prev] !== null).length : 0
+  const improvedPct = previousRankedCount > 0 ? (improved / previousRankedCount) * 100 : 50
+  const top10Pct = curStats.ranked > 0 ? (curStats.top10 / curStats.ranked) * 100 : 0
+  const positionScore = curStats.avg !== null ? Math.max(0, Math.min(100, 100 - (curStats.avg - 1) * 1.5)) : 0
+  const rankingScore = curStats.ranked > 0
+    ? Math.round(top10Pct * 0.45 + positionScore * 0.35 + Math.min(improvedPct, 100) * 0.2)
+    : 0
+  const rankingScoreLabel = rankingScore >= 80 ? "Excellent" : rankingScore >= 60 ? "Good" : rankingScore >= 40 ? "Fair" : curStats.ranked === 0 ? "No Data" : "Needs Work"
+  const rankingScoreColor = rankingScore >= 80 ? "#16a34a" : rankingScore >= 60 ? "#2563eb" : rankingScore >= 40 ? "#d97706" : "#dc2626"
+  const distBuckets = [
+    { label: "Top 3", count: curStats.top3, color: "#16a34a" },
+    { label: "4–10", count: curStats.top4to10, color: "#2563eb" },
+    { label: "11–20", count: curStats.page2, color: "#d97706" },
+    { label: "21+", count: curStats.beyond, color: "#94a3b8" },
+    { label: "Not ranking", count: curStats.notRanking, color: "#cbd5e1" },
+  ]
+  const distMax = Math.max(...distBuckets.map(b => b.count), 1)
 
   const kpis: { label: string; value: string; sub: React.ReactNode; f?: RkFilter; color: string }[] = [
-    { label: "Keywords Tracked", value: String(curStats.tracked), sub: <span className="text-[11px] text-slate-400">{curStats.ranked} ranking</span>, f: "all", color: "#334155" },
-    { label: "Avg. Position", value: curStats.avg !== null ? curStats.avg.toFixed(1) : "—", sub: prevStats ? <RkDelta value={diff(curStats.avg, prevStats.avg)} lowerIsBetter decimals={1} /> : <span className="text-[11px] text-slate-400">ranked keywords</span>, color: "#334155" },
-    { label: "Top 3", value: String(curStats.top3), sub: prevStats ? <RkDelta value={diff(curStats.top3, prevStats.top3)} /> : null, f: "top3", color: "#10B981" },
-    { label: "Top 10", value: String(curStats.top10), sub: prevStats ? <RkDelta value={diff(curStats.top10, prevStats.top10)} /> : null, f: "top10", color: "#3B82F6" },
-    { label: "Page 2 (11–20)", value: String(curStats.page2), sub: <span className="text-[11px] text-slate-400">closest to page 1</span>, f: "page2", color: "#F59E0B" },
-    { label: "Improved", value: prev ? String(improved) : "—", sub: prev ? <span className="text-[11px] text-slate-400">+{newCount} new</span> : null, f: prev ? "improved" : undefined, color: "#10B981" },
-    { label: "Declined", value: prev ? String(declined) : "—", sub: prev ? <span className="text-[11px] text-slate-400">{lostCount} lost</span> : null, f: prev ? "declined" : undefined, color: "#EF4444" },
-    { label: "Not Ranking", value: String(curStats.notRanking), sub: <span className="text-[11px] text-slate-400">outside top 100</span>, f: "notranking", color: "#94A3B8" },
+    { label: "Top 3", value: String(curStats.top3), sub: <span className="text-[11px] text-slate-400">keywords</span>, f: "top3", color: "#16a34a" },
+    { label: "Top 10", value: String(curStats.top10), sub: <span className="text-[11px] text-slate-400">on page 1</span>, f: "top10", color: "#2563eb" },
+    { label: "Top 20", value: String(top20), sub: <span className="text-[11px] text-slate-400">ranked keywords</span>, f: "top20", color: "#d97706" },
+    { label: "Improved", value: prev ? String(improved) : "—", sub: prev ? <span className="text-[11px] text-slate-400">since previous month</span> : null, f: prev ? "improved" : undefined, color: "#16a34a" },
+    { label: "Declined", value: prev ? String(declined) : "—", sub: prev ? <span className="text-[11px] text-slate-400">since previous month</span> : null, f: prev ? "declined" : undefined, color: "#dc2626" },
+    { label: "Quick Wins", value: String(quickWins.length), sub: <span className="text-[11px] text-slate-400">positions 11–20</span>, f: "page2", color: "#7c3aed" },
   ]
 
   const exportCsv = () => downloadCSV(`keyword-rankings-${cur}.csv`,
@@ -1046,7 +1042,7 @@ function KeywordRankingsPanel({ history, brand, brandText }: { history: KwHistor
       </div>
 
       {/* KPI cards */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 xl:grid-cols-8 gap-3">
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
         {kpis.map(k => {
           const active = k.f && filter === k.f && k.f !== "all"
           const Tag = k.f ? "button" : "div"
@@ -1062,70 +1058,63 @@ function KeywordRankingsPanel({ history, brand, brandText }: { history: KwHistor
         })}
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-5 gap-4">
-        {/* Month-by-month visibility */}
-        <div className="bg-white rounded-xl border border-slate-200 p-5 lg:col-span-3">
-          <div className="flex items-start justify-between mb-4 gap-3 flex-wrap">
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <div className="bg-white rounded-xl border border-slate-200 p-5">
+          <div className="text-xs font-semibold text-slate-400 uppercase tracking-widest mb-3">Ranking Health</div>
+          <div className="flex items-center gap-4">
+            <ScoreRing score={rankingScore} color={rankingScoreColor} />
             <div>
-              <div className="text-sm font-semibold text-slate-900">Month-by-Month Ranking Distribution</div>
-              <div className="text-xs text-slate-400 mt-0.5">Click a month to view it</div>
-            </div>
-            <div className="flex items-center gap-2.5 flex-wrap">
-              {buckets.map(b => (
-                <span key={b.key} className="flex items-center gap-1 text-[11px] text-slate-500">
-                  <span className="w-2.5 h-2.5 rounded-sm inline-block border border-slate-200" style={{ background: b.color }} />{b.label}
-                </span>
-              ))}
+              <div className="text-sm font-bold mb-1" style={{ color: rankingScoreColor }}>{rankingScoreLabel}</div>
+              <div className="text-xs text-slate-400">Avg. position: <span className="font-medium text-slate-600">{curStats.avg !== null ? curStats.avg.toFixed(1) : "—"}</span></div>
+              <div className="text-xs text-slate-400">Top 10: <span className="font-medium text-slate-600">{curStats.top10} keywords</span></div>
+              <div className="text-xs text-slate-400">Total tracked: <span className="font-medium text-slate-600">{curStats.tracked}</span></div>
             </div>
           </div>
-          <div className="flex items-end gap-2 h-44">
-            {chartMonths.map(m => {
-              const s = statsFor(m)!
-              const selected = m === cur
-              return (
-                <button key={m} type="button" onClick={() => { setCurSel(m); setPrevSel(null); setPage(0) }}
-                  className="flex-1 min-w-0 h-full flex flex-col items-center justify-end group"
-                  title={`${rkMonth(m, "long")}: Top 3 ${s.top3} · 4–10 ${s.top4to10} · 11–20 ${s.page2} · 21+ ${s.beyond} · Not ranking ${s.notRanking}`}>
-                  <span className={`text-[11px] font-bold tabular-nums mb-1 ${selected ? "text-blue-700" : "text-slate-500"}`}>{s.top10}</span>
-                  <div className={`w-full max-w-[44px] flex flex-col-reverse rounded-md overflow-hidden transition-all ${selected ? "ring-2 ring-blue-500 ring-offset-1" : "opacity-80 group-hover:opacity-100"}`}
-                    style={{ height: `${(s.tracked / chartMax) * 100}%`, minHeight: 4 }}>
-                    {buckets.map(b => {
-                      const v = s[b.key]
-                      return v > 0 ? <div key={b.key} style={{ height: `${(v / s.tracked) * 100}%`, background: b.color }} /> : null
-                    })}
-                  </div>
-                  <span className={`text-[10px] mt-1.5 whitespace-nowrap ${selected ? "font-bold text-slate-800" : "text-slate-400"}`}>{rkMonth(m)}</span>
-                </button>
-              )
-            })}
-          </div>
-          <div className="text-[11px] text-slate-400 mt-2">Number above each bar = keywords in the top 10</div>
         </div>
-
-        {/* Movers */}
-        <div className="bg-white rounded-xl border border-slate-200 p-5 lg:col-span-2">
-          <div className="text-sm font-semibold text-slate-900">Biggest Movers</div>
-          <div className="text-xs text-slate-400 mt-0.5 mb-3">{prev ? `${rkMonth(prev, "long")} → ${rkMonth(cur, "long")}` : "Needs two months of data"}</div>
-          {prev ? (
-            <div className="space-y-3">
-              {[{ title: "Moved up", list: gainers, up: true }, { title: "Moved down", list: losers, up: false }].map(g => (
-                <div key={g.title}>
-                  <div className={`text-[11px] font-semibold uppercase tracking-wide mb-1.5 ${g.up ? "text-emerald-600" : "text-red-500"}`}>{g.title}</div>
-                  {g.list.length === 0 ? <div className="text-xs text-slate-300 py-1">None</div> : g.list.map(r => (
-                    <div key={r.kw} className="flex items-center gap-2 py-1 text-xs">
-                      <span className="flex-1 truncate text-slate-700" title={r.kw}>{r.kw}</span>
-                      <span className="tabular-nums text-slate-400 shrink-0">{r.prev} → <span className="font-semibold text-slate-700">{r.cur}</span></span>
-                      <span className={`tabular-nums font-bold w-10 text-right shrink-0 ${g.up ? "text-emerald-600" : "text-red-500"}`}>{g.up ? "▲" : "▼"} {Math.abs(r.change!)}</span>
-                    </div>
-                  ))}
+        <div className="bg-white rounded-xl border border-slate-200 p-5 md:col-span-2">
+          <div className="text-xs font-semibold text-slate-400 uppercase tracking-widest mb-4">Ranking Distribution</div>
+          {curStats.ranked === 0 ? (
+            <p className="text-xs text-slate-400 py-4 text-center">No position data is available for this month.</p>
+          ) : (
+            <div className="space-y-2.5">
+              {distBuckets.map(b => (
+                <div key={b.label} className="flex items-center gap-3">
+                  <span className="text-xs text-slate-500 w-20 shrink-0 text-right font-medium">{b.label}</span>
+                  <div className="flex-1 h-5 bg-slate-100 rounded-full overflow-hidden">
+                    <div className="h-full rounded-full transition-all duration-700" style={{ width: `${Math.max((b.count / distMax) * 100, b.count > 0 ? 4 : 0)}%`, background: b.color }} />
+                  </div>
+                  <span className="text-xs font-bold text-slate-700 w-6 shrink-0 text-right">{b.count}</span>
                 </div>
               ))}
             </div>
-          ) : (
-            <p className="text-xs text-slate-400 py-6 text-center">Add next month&apos;s rankings to the sheet to see movement.</p>
           )}
         </div>
       </div>
+
+      {quickWins.length > 0 && (
+        <div className="rounded-xl border border-violet-200 p-4" style={{ background: "linear-gradient(135deg, #f5f3ff 0%, #eff6ff 100%)" }}>
+          <div className="flex items-center gap-2 mb-3">
+            <div className="w-7 h-7 bg-violet-100 rounded-lg flex items-center justify-center text-sm shrink-0">🎯</div>
+            <div>
+              <div className="text-sm font-bold text-violet-900">Quick Win Keywords</div>
+              <div className="text-xs text-violet-500">Positions 11–20 · Page 1 within reach with targeted optimisation</div>
+            </div>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+            {quickWins.slice(0, 6).map(r => (
+              <div key={r.kw} className="bg-white rounded-lg border border-violet-100 px-3 py-2.5 hover:border-violet-300 transition-colors">
+                <div className="text-xs font-semibold text-slate-800 mb-1.5 truncate" title={r.kw}>{r.kw}</div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-xl font-bold text-violet-700">#{r.cur}</span>
+                  {r.volume !== null && r.volume > 0 && <span className="text-xs text-slate-400 bg-slate-50 px-1.5 py-0.5 rounded">{fmt(r.volume)}/mo</span>}
+                </div>
+                {r.url && <div className="text-xs text-slate-400 truncate mt-1" title={r.url}>{formatPageUrl(r.url)}</div>}
+              </div>
+            ))}
+          </div>
+          {quickWins.length > 6 && <p className="text-xs text-violet-400 mt-2 pl-1">+{quickWins.length - 6} more quick-win keywords · use the filter above to see all</p>}
+        </div>
+      )}
 
       {/* Insights */}
       {insights.length > 0 && (
@@ -1139,8 +1128,55 @@ function KeywordRankingsPanel({ history, brand, brandText }: { history: KwHistor
         </div>
       )}
 
+      <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between flex-wrap gap-2">
+          <div className="text-sm font-semibold text-slate-900">Keyword Rankings</div>
+          <div className="text-xs text-slate-400">
+            {prev ? `${rkMonth(prev, "long")} compared with ${rkMonth(cur, "long")}` : `Current rankings for ${rkMonth(cur, "long")}`}
+          </div>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full text-xs">
+            <thead className="bg-slate-50 border-b border-slate-100">
+              <tr>
+                <th className="text-left px-4 py-2.5 font-semibold text-slate-600 min-w-[220px]">Keyword</th>
+                {hasUrl && <th className="text-left px-3 py-2.5 font-semibold text-slate-600">Landing Page</th>}
+                {hasVolume && <th className="text-right px-3 py-2.5 font-semibold text-slate-600">Volume</th>}
+                <th className="text-center px-3 py-2.5 font-semibold text-slate-600 whitespace-nowrap">
+                  {prev ? rkMonth(prev, "long") : "Previous Month"}
+                </th>
+                <th className="text-center px-3 py-2.5 font-semibold text-slate-600 whitespace-nowrap">{rkMonth(cur, "long")}</th>
+                <th className="text-center px-3 py-2.5 font-semibold text-slate-600">Change</th>
+              </tr>
+            </thead>
+            <tbody>
+              {comparisonRows.length === 0 ? (
+                <tr><td colSpan={4 + (hasUrl ? 1 : 0) + (hasVolume ? 1 : 0)} className="px-4 py-10 text-center text-slate-400">No keyword rankings are available for this month.</td></tr>
+              ) : comparisonRows.map((r, i) => (
+                <tr key={r.kw} className={`border-t border-slate-50 hover:bg-slate-50 transition-colors ${i % 2 ? "bg-[#fbfcfd]" : "bg-white"}`}>
+                  <td className="px-4 py-2.5 font-medium text-slate-800">{r.kw}</td>
+                  {hasUrl && <td className="px-3 py-2.5 max-w-[220px] truncate text-slate-500" title={r.url ?? ""}>{r.url ? formatPageUrl(r.url) : <span className="text-slate-300">—</span>}</td>}
+                  {hasVolume && <td className="px-3 py-2.5 text-right tabular-nums text-slate-600">{r.volume !== null ? fmt(r.volume) : <span className="text-slate-300">—</span>}</td>}
+                  <td className="px-3 py-2.5 text-center tabular-nums">
+                    {r.prev !== null ? <span className={`inline-flex items-center justify-center min-w-[2rem] h-6 px-1.5 rounded-md font-bold ${rkPosClass(r.prev)}`}>#{r.prev}</span> : <span className="text-slate-300">—</span>}
+                  </td>
+                  <td className="px-3 py-2.5 text-center tabular-nums">
+                    {r.cur !== null ? <span className={`inline-flex items-center justify-center min-w-[2rem] h-6 px-1.5 rounded-md font-bold ${rkPosClass(r.cur)}`}>#{r.cur}</span> : <span className="text-slate-300">—</span>}
+                  </td>
+                  <td className="px-3 py-2.5 text-center tabular-nums">{statusCell(r)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
       {/* Table */}
       <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-100">
+          <div className="text-sm font-semibold text-slate-900">Keyword Ranking History</div>
+          <div className="text-xs text-slate-400 mt-0.5">Monthly positions for the selected period and previous months</div>
+        </div>
         <div className="flex items-center justify-between px-5 py-3 border-b border-slate-100 flex-wrap gap-2">
           <div className="flex items-center gap-1.5 flex-wrap">
             {([
@@ -1920,7 +1956,7 @@ export default function ClientDashboard() {
     Promise.all([
       fetch(`/api/client/data?startDate=${fmtDate(currStart)}&endDate=${fmtDate(currEnd)}`).then(r => r.json()),
       fetch(`/api/client/data?startDate=${fmtDate(prevStart)}&endDate=${fmtDate(prevEnd)}`).then(r => r.json()),
-      fetch("/api/client/rankings").then(r => r.json()).catch(() => ({ data: [], config: null })),
+      fetch(`/api/client/rankings?scoreMonth=${encodeURIComponent(currMonthKey)}`).then(r => r.json()).catch(() => ({ data: [], scoreData: [], config: null })),
       fetch("/api/client/backlinks").then(r => r.json()).catch(() => ({ months: [] })),
       fetch("/api/client/site-audit").then(r => r.json()).catch(() => null),
     ]).then(([currData, prevData, rankData, blData, auditData]) => {
@@ -1928,28 +1964,45 @@ export default function ClientDashboard() {
       const audit = auditData && !auditData.error ? auditData as SiteAuditResult : null
       if (audit) setSiteAudit(audit)
       const rnk = (rankData.data ?? []) as RankingRow[]
+      const scoreRankRows = (rankData.scoreData ?? rnk) as RankingRow[]
+      const previousScoreRankRows = (rankData.previousScoreData ?? rnk) as RankingRow[]
       if (rnk.length > 0) setRankings(rnk)
       if (rankData.config) setRankConfig(rankData.config)
 
-      // Backlinks for current and previous period
-      interface BlMonth { month: string; count: number }
-      const blMonths: BlMonth[] = blData.months ?? []
-      const currBL = blMonths.find((m: BlMonth) => m.month === currMonthKey)?.count ?? null
-      const prevBL = blMonths.find((m: BlMonth) => m.month === prevMonthKey)?.count ?? null
-      setBacklinks({ current: currBL, previous: prevBL, monthLabel })
+      // Use this month's backlink entry as soon as it is recorded, even while
+      // analytics are still using the previous full month for score stability.
+      const backlinkMonths = blData.months ?? []
+      const calendarMonthKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`
+      const previousCalendarMonth = new Date(now.getFullYear(), now.getMonth() - 1, 1)
+      const previousCalendarMonthKey = `${previousCalendarMonth.getFullYear()}-${String(previousCalendarMonth.getMonth() + 1).padStart(2, "0")}`
+      const useCalendarMonth = !customStart || !customEnd
+      const backlinkPeriod = getBacklinkPeriod(
+        backlinkMonths,
+        useCalendarMonth ? calendarMonthKey : currMonthKey,
+        useCalendarMonth ? previousCalendarMonthKey : prevMonthKey,
+        currMonthKey,
+        prevMonthKey,
+      )
+      const currBL = backlinkPeriod.current
+      const prevBL = backlinkPeriod.previous
+      const backlinkMonthLabel = backlinkPeriod.monthKey === currMonthKey
+        ? monthLabel
+        : new Date(Number(backlinkPeriod.monthKey.slice(0, 4)), Number(backlinkPeriod.monthKey.slice(5, 7)) - 1, 1)
+          .toLocaleDateString("en-GB", { month: "long", year: "numeric" })
+      setBacklinks({ current: currBL, previous: prevBL, monthLabel: backlinkMonthLabel })
 
       // Calculate score for selected period
       const cg = currData?.gsc?.totals as GSCTotals | undefined
       const cg4 = currData?.ga4?.totals as Partial<GA4Totals> | undefined
       const cai = currData?.aiTraffic as AITrafficData | null | undefined
       const blParam = currBL !== null ? { current: currBL, previous: prevBL } : undefined
-      const currH = calcHealthScore(cg, cg4, cai, rnk, blParam, audit)
+      const currH = calcHealthScore(cg, cg4, cai, scoreRankRows, blParam, audit)
 
       // Calculate score for previous period (for comparison badge)
       const pg = prevData?.gsc?.totals as GSCTotals | undefined
       const pg4 = prevData?.ga4?.totals as Partial<GA4Totals> | undefined
       const pai = prevData?.aiTraffic as AITrafficData | null | undefined
-      const prevH = calcHealthScore(pg, pg4, pai, rnk, undefined, audit)
+      const prevH = calcHealthScore(pg, pg4, pai, previousScoreRankRows, undefined, audit)
 
       const changeReason = getScoreChangeReason(currH.comps, prevH.comps)
 
