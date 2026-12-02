@@ -217,9 +217,14 @@ function calcHealthScore(gsc: GSCTotals | undefined, ga4: Partial<GA4Totals> | u
     }
   }
 
-  const aiScore = (aiTraffic && aiTraffic.total > 0) ? 80 : 20
-  comps.push({ label: "AI Visibility", value: aiTraffic?.total ?? 0, score: aiScore })
-  weighted += aiScore * 12; totalWeight += 12
+  // AI-referred sessions come from GA4. When GA4 returned nothing for the period (not
+  // connected, or the request failed), there is nothing to score — skip it rather than
+  // counting it as zero AI traffic.
+  if (aiTraffic) {
+    const aiScore = aiTraffic.total > 0 ? 80 : 20
+    comps.push({ label: "AI Visibility", value: aiTraffic.total, score: aiScore })
+    weighted += aiScore * 12; totalWeight += 12
+  }
 
   // Keyword rankings — core agency deliverable, highest weight
   const withRanks = rankingRows.filter(r => r.currentRank !== null)
