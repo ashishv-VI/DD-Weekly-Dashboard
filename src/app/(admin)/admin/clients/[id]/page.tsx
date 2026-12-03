@@ -853,6 +853,35 @@ function RankingConfigCard({ clientId, config, onSave, onHistorySaved }: { clien
   )
 }
 
+type GoogleState = "ok" | "not_set" | "no_access" | "not_found" | "error"
+interface GoogleServiceStatus { state: GoogleState; message: string; hint?: string; resolvedSiteUrl?: string }
+interface GoogleStatus { account: string; ga4: GoogleServiceStatus; gsc: GoogleServiceStatus }
+
+const GOOGLE_BADGE: Record<GoogleState | "checking" | "unsaved", { label: string; cls: string }> = {
+  ok:        { label: "Connected",     cls: "bg-emerald-100 text-emerald-700" },
+  not_set:   { label: "Not Connected", cls: "bg-gray-200 text-gray-500" },
+  no_access: { label: "No Access",     cls: "bg-red-100 text-red-700" },
+  not_found: { label: "Invalid ID",    cls: "bg-red-100 text-red-700" },
+  error:     { label: "Error",         cls: "bg-amber-100 text-amber-700" },
+  checking:  { label: "Checking…",     cls: "bg-gray-100 text-gray-500" },
+  unsaved:   { label: "Save to check", cls: "bg-amber-50 text-amber-700" },
+}
+
+/** Badge + explanation from a real Google check, not just "an ID was typed in". */
+function googleConnectionView({ status, checking, dirty, onRecheck }: { status: GoogleServiceStatus | null; checking: boolean; dirty: boolean; onRecheck: () => void }) {
+  const key = dirty ? "unsaved" : checking || !status ? "checking" : status.state
+  const b = GOOGLE_BADGE[key]
+  return { badge: <span className={`text-xs px-2 py-0.5 rounded-full font-medium ${b.cls}`}>{b.label}</span>, detail: (
+    !dirty && !checking && status && status.state !== "not_set" ? (
+      <div className={`mt-2 text-xs rounded-lg px-3 py-2 ${status.state === "ok" ? "bg-emerald-50 text-emerald-800" : "bg-red-50 text-red-800"}`}>
+        <p>{status.message}</p>
+        {status.hint && <p className="mt-1 opacity-80">{status.hint}</p>}
+        <button type="button" onClick={onRecheck} className="mt-1 underline font-medium">Check again</button>
+      </div>
+    ) : null
+  ) }
+}
+
 export default function ClientDetailPage() {
   const { id } = useParams<{ id: string }>()
   const router = useRouter()
@@ -863,6 +892,10 @@ export default function ClientDetailPage() {
   const [error, setError] = useState("")
   const [success, setSuccess] = useState("")
   const [kwHistoryKey, setKwHistoryKey] = useState(0)
+  const [googleStatus, setGoogleStatus] = useState<GoogleStatus | null>(null)
+  const [checkingGoogle, setCheckingGoogle] = useState(true)
+  const [savedGoogle, setSavedGoogle] = useState({ ga4: "", gsc: "" })
+  const [googleCheckKey, setGoogleCheckKey] = useState(0)
 
   const logoInputRef = useRef<HTMLInputElement>(null)
   const [form, setForm] = useState({
@@ -886,9 +919,22 @@ export default function ClientDetailPage() {
         backlinkMonths: meta.backlinkMonths,
         leadsEnabled: !!d.leadsEnabled,
       })
+      setSavedGoogle({ ga4: d.ga4PropertyId || "", gsc: d.gscSiteUrl || "" })
       setLoading(false)
     })
   }, [id])
+
+  // Real Google connection check (GA4 + GSC), re-run after each save
+  useEffect(() => {
+    let cancelled = false
+    fetch(`/api/admin/clients/${id}/google-status`).then(r => r.json()).then((d: GoogleStatus) => {
+      if (!cancelled) { setGoogleStatus(d?.ga4 ? d : null); setCheckingGoogle(false) }
+    }).catch(() => { if (!cancelled) setCheckingGoogle(false) })
+    return () => { cancelled = true }
+  }, [id, googleCheckKey])
+  const recheckGoogle = () => { setCheckingGoogle(true); setGoogleCheckKey(k => k + 1) }
+  const ga4View = googleConnectionView({ status: googleStatus?.ga4 ?? null, checking: checkingGoogle, dirty: form.ga4PropertyId !== savedGoogle.ga4, onRecheck: recheckGoogle })
+  const gscView = googleConnectionView({ status: googleStatus?.gsc ?? null, checking: checkingGoogle, dirty: form.gscSiteUrl !== savedGoogle.gsc, onRecheck: recheckGoogle })
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -904,6 +950,8 @@ export default function ClientDetailPage() {
       if (!res.ok) throw new Error((await res.json()).error)
       setSuccess("Saved successfully!")
       setTimeout(() => setSuccess(""), 3000)
+      setSavedGoogle({ ga4: form.ga4PropertyId, gsc: form.gscSiteUrl })
+      recheckGoogle()
     } catch (e) { setError(e instanceof Error ? e.message : "Error") }
     finally { setSaving(false) }
   }
@@ -1198,14 +1246,13 @@ export default function ClientDetailPage() {
               <div className="flex-1">
                 <div className="flex items-center gap-2 mb-1">
                   <p className="text-sm font-semibold text-gray-900">Google Analytics 4</p>
-                  <span className={`text-xs px-2 py-0.5 rounded-full font-medium ${form.ga4PropertyId ? "bg-emerald-100 text-emerald-700" : "bg-gray-200 text-gray-500"}`}>
-                    {form.ga4PropertyId ? "Connected" : "Not Connected"}
-                  </span>
+                  {ga4View.badge}
                 </div>
                 <p className="text-xs text-gray-500 mb-3">Powers: Traffic sources, conversions, engagement time, AI traffic analysis</p>
                 <label className="block text-xs font-semibold text-gray-600 mb-1">Property ID</label>
                 <input className="w-full border border-gray-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 bg-white"
                   placeholder="e.g. 390504767" value={form.ga4PropertyId} onChange={e => setForm({ ...form, ga4PropertyId: e.target.value })} />
+                {ga4View.detail}
               </div>
             </div>
 
@@ -1227,14 +1274,13 @@ export default function ClientDetailPage() {
               <div className="flex-1">
                 <div className="flex items-center gap-2 mb-1">
                   <p className="text-sm font-semibold text-gray-900">Google Search Console</p>
-                  <span className={`text-xs px-2 py-0.5 rounded-full font-medium ${form.gscSiteUrl ? "bg-blue-100 text-blue-700" : "bg-gray-200 text-gray-500"}`}>
-                    {form.gscSiteUrl ? "Connected" : "Not Connected"}
-                  </span>
+                  {gscView.badge}
                 </div>
                 <p className="text-xs text-gray-500 mb-3">Powers: Keywords, impressions, CTR, position, health score calculation</p>
                 <label className="block text-xs font-semibold text-gray-600 mb-1">Site URL</label>
                 <input className="w-full border border-gray-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 bg-white"
-                  placeholder="e.g. https://example.com/" value={form.gscSiteUrl} onChange={e => setForm({ ...form, gscSiteUrl: e.target.value })} />
+                  placeholder="e.g. https://example.com/ or sc-domain:example.com" value={form.gscSiteUrl} onChange={e => setForm({ ...form, gscSiteUrl: e.target.value })} />
+                {gscView.detail}
               </div>
             </div>
 
