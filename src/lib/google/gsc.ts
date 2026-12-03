@@ -12,6 +12,49 @@ export async function getGSCProperties(accessToken: string) {
   return res.data.siteEntry ?? []
 }
 
+/** "https://www.Example.com/" | "sc-domain:example.com" → "example.com" */
+export function gscHost(siteUrl: string): string {
+  return siteUrl.trim().toLowerCase()
+    .replace(/^sc-domain:/, "")
+    .replace(/^[a-z]+:\/\//, "")
+    .replace(/^www\./, "")
+    .split(/[/?#]/)[0]
+}
+
+/**
+ * Pick the Search Console property to query for a configured URL. GSC only answers for the
+ * exact property string, so "https://example.com/" fails when the property is
+ * "https://www.example.com/" or "sc-domain:example.com". Prefers an exact match, then the
+ * Domain property (covers all subdomains and protocols), then any URL-prefix property for the host.
+ */
+export function pickGSCSiteUrl(configured: string, available: string[]): string {
+  if (available.includes(configured)) return configured
+  const host = gscHost(configured)
+  const sameHost = available.filter(u => gscHost(u) === host)
+  if (sameHost.length === 0) return configured
+  const domainProp = sameHost.find(u => u.startsWith("sc-domain:"))
+  if (domainProp) return domainProp
+  const rootPrefix = sameHost.filter(u => /^https?:\/\/[^/]+\/?$/.test(u))
+  return rootPrefix.find(u => u.startsWith("https://")) ?? rootPrefix[0] ?? sameHost[0]
+}
+
+const resolvedCache = new Map<string, { url: string; at: number }>()
+const RESOLVE_TTL_MS = 10 * 60 * 1000
+
+async function resolveSiteUrl(accessToken: string, configured: string): Promise<string> {
+  const hit = resolvedCache.get(configured)
+  if (hit && Date.now() - hit.at < RESOLVE_TTL_MS) return hit.url
+  try {
+    const sites = await getGSCProperties(accessToken)
+    const url = pickGSCSiteUrl(configured, sites.map(s => s.siteUrl ?? "").filter(Boolean))
+    if (url !== configured) console.warn(`[gsc] "${configured}" is not a GSC property; using "${url}"`)
+    resolvedCache.set(configured, { url, at: Date.now() })
+    return url
+  } catch {
+    return configured
+  }
+}
+
 export interface GSCMetrics {
   clicks: number
   impressions: number
@@ -41,11 +84,12 @@ export interface KeywordRow {
 
 export async function getGSCMetrics(
   accessToken: string,
-  siteUrl: string,
+  configuredSiteUrl: string,
   startDate: string,
   endDate: string,
 ): Promise<{ totals: GSCMetrics; daily: GSCDailyRow[] }> {
   const client = getGSCClient(accessToken)
+  const siteUrl = await resolveSiteUrl(accessToken, configuredSiteUrl)
   const prevRange = shiftDateRange(startDate, endDate)
 
   const [currRes, prevRes, dailyRes] = await Promise.all([
@@ -90,12 +134,13 @@ export async function getGSCMetrics(
 
 export async function getTopKeywords(
   accessToken: string,
-  siteUrl: string,
+  configuredSiteUrl: string,
   startDate: string,
   endDate: string,
   rowLimit = 100,
 ): Promise<KeywordRow[]> {
   const client = getGSCClient(accessToken)
+  const siteUrl = await resolveSiteUrl(accessToken, configuredSiteUrl)
   const res = await client.searchanalytics.query({
     siteUrl,
     requestBody: {
@@ -125,12 +170,13 @@ export interface KeywordWithPage {
 
 export async function getKeywordsWithPages(
   accessToken: string,
-  siteUrl: string,
+  configuredSiteUrl: string,
   startDate: string,
   endDate: string,
   rowLimit = 50,
 ): Promise<KeywordWithPage[]> {
   const client = getGSCClient(accessToken)
+  const siteUrl = await resolveSiteUrl(accessToken, configuredSiteUrl)
   const res = await client.searchanalytics.query({
     siteUrl,
     requestBody: {
@@ -152,12 +198,13 @@ export async function getKeywordsWithPages(
 
 export async function getLandingPages(
   accessToken: string,
-  siteUrl: string,
+  configuredSiteUrl: string,
   startDate: string,
   endDate: string,
   rowLimit = 100,
 ) {
   const client = getGSCClient(accessToken)
+  const siteUrl = await resolveSiteUrl(accessToken, configuredSiteUrl)
   const res = await client.searchanalytics.query({
     siteUrl,
     requestBody: {
@@ -187,9 +234,10 @@ export interface SitemapEntry {
 
 export async function getSitemapStatus(
   accessToken: string,
-  siteUrl: string,
+  configuredSiteUrl: string,
 ): Promise<SitemapEntry[]> {
   const client = getGSCClient(accessToken)
+  const siteUrl = await resolveSiteUrl(accessToken, configuredSiteUrl)
   try {
     const res = await client.sitemaps.list({ siteUrl })
     return (res.data.sitemap ?? []).map((s) => ({
@@ -213,11 +261,12 @@ export interface IndexCoverage {
 
 export async function getIndexCoverage(
   accessToken: string,
-  siteUrl: string,
+  configuredSiteUrl: string,
   startDate: string,
   endDate: string,
 ): Promise<IndexCoverage> {
   const client = getGSCClient(accessToken)
+  const siteUrl = await resolveSiteUrl(accessToken, configuredSiteUrl)
   try {
     // Query total impressions to estimate coverage — GSC doesn't expose index count directly
     const [withImpr, total] = await Promise.all([
