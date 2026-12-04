@@ -1,6 +1,6 @@
 "use client"
 // cache-bust: 2026-09-16
-import { useEffect, useState, useMemo, useRef } from "react"
+import { useEffect, useState, useMemo, useRef, useCallback } from "react"
 import { useRouter } from "next/navigation"
 import { DATE_PRESETS } from "@/lib/dateRange"
 import { calcWeeklyBenchmarks } from "@/lib/benchmarks"
@@ -877,7 +877,6 @@ function KeywordRankingsPanel({ history, brand, brandText, brandTerms }: { histo
     () => kwType === "all" ? history.keywords : history.keywords.filter(kw => typeOf[kw] === kwType),
     [history.keywords, kwType, typeOf],
   )
-  const typeFromSheet = history.keywords.some(kw => segmentKeywordType(meta[kw]?.segment) !== null)
   const [curSel, setCurSel] = useState<string | null>(null)
   const [prevSel, setPrevSel] = useState<string | null>(null)
   const [filter, setFilterRaw] = useState<RkFilter>("all")
@@ -952,6 +951,31 @@ function KeywordRankingsPanel({ history, brand, brandText, brandTerms }: { histo
   }
   const brandSummary = typeSummary("brand"), nonBrandSummary = typeSummary("nonbrand")
   const showTypeSplit = history.keywords.some(kw => typeOf[kw] === "brand") && history.keywords.some(kw => typeOf[kw] === "nonbrand")
+  const example = (t: KeywordType) => history.keywords.find(kw => typeOf[kw] === t && tracked(kw, cur))
+  const typeHelp: Record<"all" | KeywordType, React.ReactNode> = {
+    all: <>All tracked keywords. Choose <b className="text-violet-700">Brand</b> or <b className="text-sky-700">Non-Brand</b> to see only that group in the cards and the table below.</>,
+    brand: <><b className="text-violet-700">Brand keywords</b> include your brand name{example("brand") ? <>, e.g. &quot;{example("brand")}&quot;</> : null}. These are people who already know you.</>,
+    nonbrand: <><b className="text-sky-700">Non-Brand keywords</b> are general searches without your brand name{example("nonbrand") ? <>, e.g. &quot;{example("nonbrand")}&quot;</> : null}. These are new customers finding you.</>,
+  }
+  const typeLabel = kwType === "all" ? "All Keywords" : `${KW_TYPE_STYLE[kwType].label} Keywords`
+  const typeColor = kwType === "all" ? "#0f172a" : KW_TYPE_STYLE[kwType].color
+  const typeTabs = (size: "lg" | "sm") => (
+    <div className="inline-flex rounded-lg border border-slate-200 p-0.5 bg-slate-50" role="tablist" aria-label="Keyword type">
+      {(["all", "brand", "nonbrand"] as const).map(key => {
+        const n = key === "all" ? brandSummary.tracked + nonBrandSummary.tracked : (key === "brand" ? brandSummary : nonBrandSummary).tracked
+        const active = kwType === key
+        const color = key === "all" ? "#0f172a" : KW_TYPE_STYLE[key].color
+        return (
+          <button key={key} type="button" role="tab" aria-selected={active} onClick={() => setKwType(key)}
+            className={`${size === "lg" ? "text-sm px-4 py-2" : "text-xs px-3 py-1.5"} font-semibold rounded-md transition-all inline-flex items-center gap-1.5`}
+            style={active ? { background: color, color: "white" } : { color: "#475569" }}>
+            {key === "all" ? "All" : KW_TYPE_STYLE[key].label}
+            <span className={`text-[11px] px-1.5 rounded-full tabular-nums ${active ? "bg-white/25" : "bg-slate-200 text-slate-600"}`}>{n}</span>
+          </button>
+        )
+      })}
+    </div>
+  )
 
   const count = (s: RkStatus) => rows.filter(r => r.status === s).length
   const improved = count("up"), declined = count("down")
@@ -986,11 +1010,6 @@ function KeywordRankingsPanel({ history, brand, brandText, brandTerms }: { histo
     if (sortBy === "volume") return nullsLast(a.volume, b.volume, dir)
     if (sortBy === "change") return nullsLast(a.change, b.change, -dir)
     return nullsLast(a.cur, b.cur, dir)
-  })
-  const comparisonRows = [...rows].sort((a, b) => {
-    if (a.cur === null) return b.cur === null ? 0 : 1
-    if (b.cur === null) return -1
-    return a.cur - b.cur
   })
   const paged = sorted.slice(page * pageSize, (page + 1) * pageSize)
   const handleSort = (col: typeof sortBy) => {
@@ -1085,67 +1104,45 @@ function KeywordRankingsPanel({ history, brand, brandText, brandTerms }: { histo
         </div>
       </div>
 
-      {/* Brand vs Non-Brand */}
+      {/* Brand vs Non-Brand: one switch that controls everything below */}
       {showTypeSplit && (
-        <div className="bg-white rounded-xl border border-slate-200 p-5">
-          <div className="flex items-start justify-between flex-wrap gap-3 mb-4">
-            <div>
-              <div className="text-sm font-semibold text-slate-900">Brand vs Non-Brand Keywords</div>
-              <div className="text-xs text-slate-400 mt-0.5 max-w-xl">
-                <span className="font-medium text-violet-700">Brand</span> = searches that include your brand name (people who already know you).{" "}
-                <span className="font-medium text-sky-700">Non-Brand</span> = general searches like &quot;electric scooter price&quot; (new customers finding you).
-                {typeFromSheet ? " Groups come from your Google Sheet tabs." : brandTerms.length > 0 ? ` Brand keywords are the ones containing "${brandTerms[0]}".` : ""}
-              </div>
+        <div className="bg-white rounded-xl border-2 p-4 transition-colors" style={{ borderColor: kwType === "all" ? "#e2e8f0" : typeColor }}>
+          <div className="flex items-center justify-between flex-wrap gap-3">
+            <div className="min-w-0">
+              <div className="text-sm font-semibold text-slate-900">Brand vs Non-Brand</div>
+              <div className="text-xs text-slate-500 mt-0.5 max-w-2xl">{typeHelp[kwType]}</div>
             </div>
-            <div className="inline-flex rounded-lg border border-slate-200 p-0.5 bg-slate-50">
-              {([
-                ["all", `All (${brandSummary.tracked + nonBrandSummary.tracked})`],
-                ["brand", `Brand (${brandSummary.tracked})`],
-                ["nonbrand", `Non-Brand (${nonBrandSummary.tracked})`],
-              ] as ["all" | KeywordType, string][]).map(([key, label]) => (
-                <button key={key} type="button" onClick={() => setKwType(key)}
-                  className={`text-xs font-semibold px-3 py-1.5 rounded-md transition-all ${kwType === key ? "bg-white shadow-sm" : "text-slate-500 hover:text-slate-700"}`}
-                  style={kwType === key ? { color: key === "all" ? "#0f172a" : KW_TYPE_STYLE[key].color } : undefined}>
-                  {label}
-                </button>
-              ))}
-            </div>
+            {typeTabs("lg")}
           </div>
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            {(["brand", "nonbrand"] as KeywordType[]).map(t => {
-              const s = t === "brand" ? brandSummary : nonBrandSummary
-              const st = KW_TYPE_STYLE[t]
-              const active = kwType === t
-              return (
-                <button key={t} type="button" onClick={() => setKwType(active ? "all" : t)}
-                  className="rounded-xl border p-4 text-left transition-all hover:shadow-sm"
-                  style={{ background: st.bg, borderColor: active ? st.color : "#e2e8f0", boxShadow: active ? `0 0 0 1px ${st.color}` : undefined }}>
-                  <div className="flex items-center justify-between mb-3">
-                    <span className="text-sm font-bold" style={{ color: st.color }}>{st.label} Keywords</span>
-                    <span className="text-xs text-slate-500">{s.tracked} tracked</span>
-                  </div>
-                  <div className="grid grid-cols-4 gap-2">
-                    {[
-                      { l: "Top 3", v: String(s.top3) },
-                      { l: "Top 10", v: `${s.top10}`, sub: s.tracked ? `${Math.round((s.top10 / s.tracked) * 100)}%` : "" },
-                      { l: "Avg. position", v: s.avg !== null ? s.avg.toFixed(1) : "—" },
-                      { l: prev ? "Up / Down" : "Movement", v: prev ? `▲${s.up} ▼${s.down}` : "—" },
-                    ].map(x => (
-                      <div key={x.l}>
-                        <div className="text-[11px] text-slate-500">{x.l}</div>
-                        <div className="text-lg font-bold text-slate-800 tabular-nums leading-tight">{x.v}</div>
-                        {x.sub && <div className="text-[11px] text-slate-400">{x.sub} of tracked</div>}
-                      </div>
-                    ))}
-                  </div>
-                </button>
-              )
-            })}
-          </div>
-          {kwType !== "all" && (
-            <div className="mt-3 text-xs px-3 py-2 rounded-lg border" style={{ background: KW_TYPE_STYLE[kwType].bg, borderColor: "#e2e8f0", color: KW_TYPE_STYLE[kwType].color }}>
-              Showing <span className="font-semibold">{KW_TYPE_STYLE[kwType].label}</span> keywords only. Everything below (cards, health, quick wins and tables) is for this group.{" "}
-              <button type="button" onClick={() => setKwType("all")} className="underline font-semibold">Show all</button>
+          {kwType === "all" && (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 mt-4">
+              {(["brand", "nonbrand"] as KeywordType[]).map(t => {
+                const s = t === "brand" ? brandSummary : nonBrandSummary
+                const st = KW_TYPE_STYLE[t]
+                return (
+                  <button key={t} type="button" onClick={() => setKwType(t)}
+                    className="group rounded-xl border p-4 text-left transition-all hover:shadow-md"
+                    style={{ background: st.bg, borderColor: "#e2e8f0" }}>
+                    <div className="flex items-center justify-between mb-3">
+                      <span className="text-sm font-bold" style={{ color: st.color }}>{st.label} Keywords · {s.tracked}</span>
+                      <span className="text-xs font-semibold opacity-70 group-hover:opacity-100" style={{ color: st.color }}>View only {st.label} →</span>
+                    </div>
+                    <div className="grid grid-cols-4 gap-2">
+                      {[
+                        { l: "Top 3", v: String(s.top3) },
+                        { l: "Top 10", v: String(s.top10) },
+                        { l: "Avg. position", v: s.avg !== null ? s.avg.toFixed(1) : "—" },
+                        { l: prev ? "Up / Down" : "Movement", v: prev ? `▲${s.up} ▼${s.down}` : "—" },
+                      ].map(x => (
+                        <div key={x.l}>
+                          <div className="text-[11px] text-slate-500">{x.l}</div>
+                          <div className="text-lg font-bold text-slate-800 tabular-nums leading-tight">{x.v}</div>
+                        </div>
+                      ))}
+                    </div>
+                  </button>
+                )
+              })}
             </div>
           )}
         </div>
@@ -1238,64 +1235,21 @@ function KeywordRankingsPanel({ history, brand, brandText, brandTerms }: { histo
         </div>
       )}
 
-      <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
-        <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between flex-wrap gap-2">
-          <div className="text-sm font-semibold text-slate-900">Keyword Rankings</div>
-          <div className="text-xs text-slate-400">
-            {prev ? `${rkMonth(prev, "long")} compared with ${rkMonth(cur, "long")}` : `Current rankings for ${rkMonth(cur, "long")}`}
-          </div>
-        </div>
-        <div className="overflow-x-auto">
-          <table className="w-full text-xs">
-            <thead className="bg-slate-50 border-b border-slate-100">
-              <tr>
-                <th className="text-left px-4 py-2.5 font-semibold text-slate-600 min-w-[220px]">Keyword</th>
-                {hasUrl && <th className="text-left px-3 py-2.5 font-semibold text-slate-600">Landing Page</th>}
-                {hasVolume && <th className="text-right px-3 py-2.5 font-semibold text-slate-600">Volume</th>}
-                <th className="text-center px-3 py-2.5 font-semibold text-slate-600 whitespace-nowrap">
-                  {prev ? rkMonth(prev, "long") : "Previous Month"}
-                </th>
-                <th className="text-center px-3 py-2.5 font-semibold text-slate-600 whitespace-nowrap">{rkMonth(cur, "long")}</th>
-                <th className="text-center px-3 py-2.5 font-semibold text-slate-600">Change</th>
-              </tr>
-            </thead>
-            <tbody>
-              {comparisonRows.length === 0 ? (
-                <tr><td colSpan={4 + (hasUrl ? 1 : 0) + (hasVolume ? 1 : 0)} className="px-4 py-10 text-center text-slate-400">No keyword rankings are available for this month.</td></tr>
-              ) : comparisonRows.map((r, i) => (
-                <tr key={r.kw} className={`border-t border-slate-50 hover:bg-slate-50 transition-colors ${i % 2 ? "bg-[#fbfcfd]" : "bg-white"}`}>
-                  <td className="px-4 py-2.5 font-medium text-slate-800">
-                    <div className="flex items-center gap-1.5">
-                      <span>{r.kw}</span>
-                      {showTypeSplit && <KwTypeBadge type={r.type} />}
-                    </div>
-                  </td>
-                  {hasUrl && <td className="px-3 py-2.5 max-w-[220px] truncate text-slate-500" title={r.url ?? ""}>{r.url ? formatPageUrl(r.url) : <span className="text-slate-300">—</span>}</td>}
-                  {hasVolume && <td className="px-3 py-2.5 text-right tabular-nums text-slate-600">{r.volume !== null ? fmt(r.volume) : <span className="text-slate-300">—</span>}</td>}
-                  <td className="px-3 py-2.5 text-center tabular-nums">
-                    {r.prev !== null ? <span className={`inline-flex items-center justify-center min-w-[2rem] h-6 px-1.5 rounded-md font-bold ${rkPosClass(r.prev)}`}>#{r.prev}</span> : <span className="text-slate-300">—</span>}
-                  </td>
-                  <td className="px-3 py-2.5 text-center tabular-nums">
-                    {r.cur !== null ? <span className={`inline-flex items-center justify-center min-w-[2rem] h-6 px-1.5 rounded-md font-bold ${rkPosClass(r.cur)}`}>#{r.cur}</span> : <span className="text-slate-300">—</span>}
-                  </td>
-                  <td className="px-3 py-2.5 text-center tabular-nums">{statusCell(r)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </div>
-
       {/* Table */}
       <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
-        <div className="px-5 py-4 border-b border-slate-100">
-          <div className="text-sm font-semibold text-slate-900">Keyword Ranking History</div>
-          <div className="text-xs text-slate-400 mt-0.5">Monthly positions for the selected period and previous months</div>
+        <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between flex-wrap gap-3" style={kwType === "all" ? undefined : { background: KW_TYPE_STYLE[kwType].bg }}>
+          <div>
+            <div className="text-sm font-semibold" style={{ color: typeColor }}>{typeLabel} <span className="text-slate-400 font-normal">· {rows.length}</span></div>
+            <div className="text-xs text-slate-400 mt-0.5">
+              {prev ? `Monthly positions · change is ${rkMonth(prev, "long")} → ${rkMonth(cur, "long")}` : `Monthly positions up to ${rkMonth(cur, "long")}`}
+            </div>
+          </div>
+          {showTypeSplit && typeTabs("sm")}
         </div>
         <div className="flex items-center justify-between px-5 py-3 border-b border-slate-100 flex-wrap gap-2">
           <div className="flex items-center gap-1.5 flex-wrap">
             {([
-              ["all", "All"], ["top3", "Top 3"], ["top4to10", "4–10"], ["page2", "11–20"], ["beyond20", "21+"],
+              ["all", "All positions"], ["top3", "Top 3"], ["top4to10", "4–10"], ["page2", "11–20"], ["beyond20", "21+"],
               ...(prev ? [["improved", "▲ Improved"], ["declined", "▼ Declined"], ["new", "New"], ["lost", "Lost"]] : []),
               ["notranking", "Not ranking"],
             ] as [RkFilter, string][]).map(([key, label]) => (
@@ -2227,19 +2181,15 @@ export default function ClientDashboard() {
       .finally(() => setKwHistoryLoading(false))
   }
 
-  const brandName = useMemo(() => {
-    if (!client) return ""
-    return client.domain.replace(/^https?:\/\//, "").replace(/^www\./, "").split(".")[0]
-  }, [client])
+  // Same Brand / Non-Brand rule as the rankings panel ("e sprinto g1" and "esprinto g1" are both Brand)
+  const kwBrandTerms = useMemo(() => brandTermsFor(client?.name, client?.domain), [client?.name, client?.domain])
+  const isBrandKw = useCallback((kw: string) => classifyKeyword(kw, null, kwBrandTerms) === "brand", [kwBrandTerms])
 
   const filteredKeywords = useMemo(() => {
     const kws = data?.keywords ?? []
     if (kwFilter === "all") return kws
-    return kws.filter(k => {
-      const isBranded = k.keyword.toLowerCase().includes(brandName.toLowerCase())
-      return kwFilter === "branded" ? isBranded : !isBranded
-    })
-  }, [data?.keywords, kwFilter, brandName])
+    return kws.filter(k => kwFilter === "branded" ? isBrandKw(k.keyword) : !isBrandKw(k.keyword))
+  }, [data?.keywords, kwFilter, isBrandKw])
 
   const sortedKeywords = useMemo(() =>
     [...filteredKeywords].sort((a, b) => {
@@ -3519,19 +3469,21 @@ export default function ClientDashboard() {
                       <div className="flex border border-slate-200 rounded-lg overflow-hidden text-xs font-medium">
                         {(["all", "branded", "non-branded"] as const).map(f => {
                           const count = f === "all" ? keywords.length
-                            : f === "branded" ? keywords.filter(k => k.keyword.toLowerCase().includes(brandName.toLowerCase())).length
-                            : keywords.filter(k => !k.keyword.toLowerCase().includes(brandName.toLowerCase())).length
+                            : f === "branded" ? keywords.filter(k => isBrandKw(k.keyword)).length
+                            : keywords.filter(k => !isBrandKw(k.keyword)).length
+                          const color = f === "all" ? "#0f172a" : f === "branded" ? KW_TYPE_STYLE.brand.color : KW_TYPE_STYLE.nonbrand.color
                           return (
                             <button key={f} onClick={() => { setKwFilter(f); setKwPage(0) }}
-                              className={`px-3 py-1.5 transition-all border-r last:border-r-0 border-slate-200 ${kwFilter === f ? "bg-slate-900 text-white" : "text-slate-600 hover:bg-slate-50"}`}>
-                              {f === "all" ? `All (${count})` : f === "branded" ? `Branded (${count})` : `Generic (${count})`}
+                              className={`px-3 py-1.5 transition-all border-r last:border-r-0 border-slate-200 ${kwFilter === f ? "text-white" : "text-slate-600 hover:bg-slate-50"}`}
+                              style={kwFilter === f ? { background: color } : undefined}>
+                              {f === "all" ? `All (${count})` : f === "branded" ? `Brand (${count})` : `Non-Brand (${count})`}
                             </button>
                           )
                         })}
                       </div>
                       <ExportBtn onClick={() => downloadCSV("keywords.csv",
                         ["Keyword", "Type", "Clicks", "Impressions", "CTR", "Position"],
-                        sortedKeywords.map(k => [k.keyword, k.keyword.toLowerCase().includes(brandName.toLowerCase()) ? "Branded" : "Generic", k.clicks, k.impressions, `${k.ctr.toFixed(2)}%`, k.position.toFixed(1)])
+                        sortedKeywords.map(k => [k.keyword, isBrandKw(k.keyword) ? "Brand" : "Non-Brand", k.clicks, k.impressions, `${k.ctr.toFixed(2)}%`, k.position.toFixed(1)])
                       )} />
                     </div>
                   </div>
@@ -3553,15 +3505,12 @@ export default function ClientDashboard() {
                         </thead>
                         <tbody className="divide-y divide-slate-50">
                           {pagedKeywords.map((kw, i) => {
-                            const isBranded = kw.keyword.toLowerCase().includes(brandName.toLowerCase())
                             return (
                               <tr key={kw.keyword} className="hover:bg-blue-50 transition-colors">
                                 <td className="px-4 py-2.5 text-xs text-slate-400 tabular-nums">{kwPage * kwPageSize + i + 1}</td>
                                 <td className="px-4 py-2.5 max-w-xs"><div className="truncate text-sm font-medium text-slate-900">{kw.keyword}</div></td>
                                 <td className="px-4 py-2.5">
-                                  <span className={`text-xs px-2 py-0.5 rounded font-medium ${isBranded ? "bg-blue-50 text-blue-700" : "bg-slate-100 text-slate-600"}`}>
-                                    {isBranded ? "Branded" : "Generic"}
-                                  </span>
+                                  <KwTypeBadge type={isBrandKw(kw.keyword) ? "brand" : "nonbrand"} />
                                 </td>
                                 <td className="px-4 py-2.5 text-right text-sm tabular-nums font-semibold text-slate-800">{fmt(kw.clicks)}</td>
                                 <td className="px-4 py-2.5 text-right text-sm tabular-nums text-slate-600">{fmt(kw.impressions)}</td>

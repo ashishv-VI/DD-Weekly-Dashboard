@@ -30,9 +30,13 @@ export function brandTermsFor(name: string | null | undefined, domain: string | 
   return [...terms]
 }
 
+/**
+ * Brand when the sheet tab says Brand, or when the keyword contains the brand name
+ * (a search with your brand name in it is a brand search, even if it sits in a Non-Brand tab).
+ * Otherwise Non-Brand.
+ */
 export function classifyKeyword(keyword: string, segment: string | null | undefined, brandTerms: string[]): KeywordType {
-  const fromSegment = segmentKeywordType(segment)
-  if (fromSegment) return fromSegment
+  if (segmentKeywordType(segment) === "brand") return "brand"
   const kw = squash(keyword)
   return brandTerms.some(t => kw.includes(t)) ? "brand" : "nonbrand"
 }

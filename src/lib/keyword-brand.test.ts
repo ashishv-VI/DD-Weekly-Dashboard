@@ -26,9 +26,10 @@ describe("brandTermsFor", () => {
 
 describe("classifyKeyword", () => {
   const terms = ["esprinto"]
-  it("prefers the sheet tab", () => {
-    expect(classifyKeyword("electric scooter", "Brand", terms)).toBe("brand")
-    expect(classifyKeyword("esprinto g1", "Non-Brand", terms)).toBe("nonbrand")
+  it("uses the Brand tab, and the brand name even inside a Non-Brand tab", () => {
+    expect(classifyKeyword("g1 scooter", "Brand", terms)).toBe("brand")
+    expect(classifyKeyword("e sprinto g1", "Non-Brand", terms)).toBe("brand")
+    expect(classifyKeyword("electric scooter cost per km", "Non-Brand", terms)).toBe("nonbrand")
   })
   it("falls back to the brand name in the keyword", () => {
     expect(classifyKeyword("e-sprinto g1 electric scooter price", null, terms)).toBe("brand")
