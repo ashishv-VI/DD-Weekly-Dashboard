@@ -812,7 +812,7 @@ function ExportBtn({ onClick }: { onClick: () => void }) {
 
 // ─── Keyword Rankings panel (monthly history synced from Google Sheet) ────────
 
-type RkFilter = "all" | "top3" | "top10" | "top20" | "page2" | "improved" | "declined" | "new" | "lost" | "notranking"
+type RkFilter = "all" | "top3" | "top10" | "top4to10" | "top20" | "page2" | "beyond20" | "improved" | "declined" | "new" | "lost" | "notranking"
 type RkStatus = "up" | "down" | "same" | "new" | "lost" | "none"
 
 const INTENT_STYLE: Record<string, string> = {
@@ -963,7 +963,9 @@ function KeywordRankingsPanel({ history, brand, brandText, brandTerms }: { histo
     all: () => true,
     top3: r => r.cur !== null && r.cur <= 3,
     top10: r => r.cur !== null && r.cur <= 10,
+    top4to10: r => r.cur !== null && r.cur > 3 && r.cur <= 10,
     top20: r => r.cur !== null && r.cur <= 20,
+    beyond20: r => r.cur === null || r.cur > 20,
     page2: r => r.cur !== null && r.cur > 10 && r.cur <= 20,
     improved: r => r.status === "up",
     declined: r => r.status === "down",
@@ -1012,7 +1014,6 @@ function KeywordRankingsPanel({ history, brand, brandText, brandTerms }: { histo
   const page2Best = rows.filter(r => r.cur !== null && r.cur > 10 && r.cur <= 20).sort((a, b) => (b.volume ?? 0) - (a.volume ?? 0))
   if (page2Best.length) insights.push({ type: "info", text: `${page2Best.length} keyword${page2Best.length > 1 ? "s are" : " is"} on page 2 (positions 11–20) and closest to page 1${page2Best[0].volume ? `, led by "${page2Best[0].kw}" (${fmt(page2Best[0].volume)} searches/mo)` : ""}.` })
 
-  const top20 = curStats.top3 + curStats.top4to10 + curStats.page2
   const quickWins = rows
     .filter(r => r.cur !== null && r.cur > 10 && r.cur <= 20)
     .sort((a, b) => (b.volume ?? 0) - (a.volume ?? 0))
@@ -1036,11 +1037,11 @@ function KeywordRankingsPanel({ history, brand, brandText, brandTerms }: { histo
 
   const kpis: { label: string; value: string; sub: React.ReactNode; f?: RkFilter; color: string }[] = [
     { label: "Top 3", value: String(curStats.top3), sub: <span className="text-[11px] text-slate-400">keywords</span>, f: "top3", color: "#16a34a" },
-    { label: "Top 10", value: String(curStats.top10), sub: <span className="text-[11px] text-slate-400">on page 1</span>, f: "top10", color: "#2563eb" },
-    { label: "Top 20", value: String(top20), sub: <span className="text-[11px] text-slate-400">ranked keywords</span>, f: "top20", color: "#d97706" },
+    { label: "Positions 4–10", value: String(curStats.top4to10), sub: <span className="text-[11px] text-slate-400">rest of page 1</span>, f: "top4to10", color: "#2563eb" },
+    { label: "Quick Wins", value: String(quickWins.length), sub: <span className="text-[11px] text-slate-400">positions 11–20</span>, f: "page2", color: "#7c3aed" },
+    { label: "Beyond 20", value: String(curStats.beyond + curStats.notRanking), sub: <span className="text-[11px] text-slate-400">21+ or not ranking</span>, f: "beyond20", color: "#64748b" },
     { label: "Improved", value: prev ? String(improved) : "—", sub: prev ? <span className="text-[11px] text-slate-400">since previous month</span> : null, f: prev ? "improved" : undefined, color: "#16a34a" },
     { label: "Declined", value: prev ? String(declined) : "—", sub: prev ? <span className="text-[11px] text-slate-400">since previous month</span> : null, f: prev ? "declined" : undefined, color: "#dc2626" },
-    { label: "Quick Wins", value: String(quickWins.length), sub: <span className="text-[11px] text-slate-400">positions 11–20</span>, f: "page2", color: "#7c3aed" },
   ]
 
   const exportCsv = () => downloadCSV(`keyword-rankings-${cur}.csv`,
@@ -1294,7 +1295,7 @@ function KeywordRankingsPanel({ history, brand, brandText, brandTerms }: { histo
         <div className="flex items-center justify-between px-5 py-3 border-b border-slate-100 flex-wrap gap-2">
           <div className="flex items-center gap-1.5 flex-wrap">
             {([
-              ["all", "All"], ["top3", "Top 3"], ["top10", "Top 10"], ["page2", "11–20"],
+              ["all", "All"], ["top3", "Top 3"], ["top4to10", "4–10"], ["page2", "11–20"], ["beyond20", "21+"],
               ...(prev ? [["improved", "▲ Improved"], ["declined", "▼ Declined"], ["new", "New"], ["lost", "Lost"]] : []),
               ["notranking", "Not ranking"],
             ] as [RkFilter, string][]).map(([key, label]) => (
