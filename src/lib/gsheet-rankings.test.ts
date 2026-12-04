@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest"
-import { parseMonthColumn, parsePosition, parseVolume, normaliseIntent, parseRankingRows } from "./gsheet-rankings"
+import * as XLSX from "xlsx"
+import { parseMonthColumn, parsePosition, parseVolume, normaliseIntent, parseRankingRows, parseWorkbook } from "./gsheet-rankings"
 
 describe("parseMonthColumn", () => {
   it.each([
@@ -106,5 +107,28 @@ describe("report-style sheets", () => {
     expect(sheet!.columns.searchVolume).toBe("Search Volume (India) SemRush")
     expect(sheet!.months.map(m => m.month)).toEqual(["2025-02", "2025-03"])
     expect(sheet!.keywords[0]).toMatchObject({ searchVolume: 390, positions: { "2025-01": null, "2025-02": 16, "2025-03": 29 } })
+  })
+})
+
+describe("parseWorkbook with Brand / Non-Brand tabs", () => {
+  const tab = (rows: string[][]) => XLSX.utils.aoa_to_sheet(rows)
+  const header = ["#", "Keyword", "Search Volume", "Sep", "Oct", "Nov (1–25)"]
+  const wb = XLSX.utils.book_new()
+  // Same layout as the e-Sprinto sheet: brand rows were also pasted at the bottom of Non-Brand
+  XLSX.utils.book_append_sheet(wb, tab([["title"], ["note"], header,
+    ["1", "electric scooter cost per km", "80", "1", "2", "1"],
+    ["2", "e sprinto g1", "—", "—", "2", "4"]]), "Non-Brand")
+  XLSX.utils.book_append_sheet(wb, tab([["title"], ["note"], header,
+    ["1", "e sprinto g1", "—", "—", "2", "4"],
+    ["2", "g1 scooter", "—", "—", "2", "2"]]), "Brand")
+
+  it("keeps a keyword listed in both tabs once, as Brand", () => {
+    const { sheet, error } = parseWorkbook(wb, "Non-Brand, Brand", new Date("2026-12-03"))
+    expect(error).toBeUndefined()
+    const seg = Object.fromEntries(sheet!.keywords.map(k => [k.keyword, k.segment]))
+    expect(sheet!.keywords).toHaveLength(3)
+    expect(seg["e sprinto g1"]).toBe("Brand")
+    expect(seg["g1 scooter"]).toBe("Brand")
+    expect(seg["electric scooter cost per km"]).toBe("Non-Brand")
   })
 })

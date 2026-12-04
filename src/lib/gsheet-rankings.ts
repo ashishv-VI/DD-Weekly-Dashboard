@@ -12,6 +12,7 @@
 import * as XLSX from "xlsx"
 import { ym, cleanHeader, parseMonthColumn, parseMonthOnly } from "./month-header"
 import { builtInGsheetConfig, type GsheetConfig } from "./built-in-sheets"
+import { segmentKeywordType } from "./keyword-brand"
 
 export { parseMonthColumn, parseMonthOnly }
 
@@ -313,8 +314,16 @@ export function parseWorkbook(wb: XLSX.WorkBook, tabSpec: string, today = new Da
   // When auto-detection found exactly one tab, it is not a "group"
   if (!wanted.length && parsed.length === 1) parsed[0].keywords.forEach(k => { k.segment = null })
 
-  const seen = new Set<string>()
-  const keywords = parsed.flatMap(p => p.keywords).filter(k => !seen.has(k.keyword.toLowerCase()) && seen.add(k.keyword.toLowerCase()))
+  // A keyword listed in several tabs is kept once. If one of those tabs is a "Brand" tab it wins:
+  // brand rows are often copied into the Non-Brand tab too, and they are still brand searches.
+  const byKeyword = new Map<string, SheetKeyword>()
+  for (const k of parsed.flatMap(p => p.keywords)) {
+    const key = k.keyword.toLowerCase()
+    const prev = byKeyword.get(key)
+    if (!prev) byKeyword.set(key, k)
+    else if (segmentKeywordType(k.segment) === "brand" && segmentKeywordType(prev.segment) !== "brand") byKeyword.set(key, k)
+  }
+  const keywords = Array.from(byKeyword.values())
   const monthMap = new Map<string, SheetMonth>()
   for (const m of parsed.flatMap(p => p.months)) if (!monthMap.has(m.month)) monthMap.set(m.month, m)
   const months = Array.from(monthMap.values())
