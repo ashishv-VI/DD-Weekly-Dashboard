@@ -1573,7 +1573,7 @@ function ScoreHistoryCard({ score }: { score: number }) {
 
 // ─── Premium Health Score Card ────────────────────────────────────────────────
 
-function PremiumHealthCard({ score, gsc, ga4, multiPs, monthLabel, prevScore, prevMonthLabel, changeReason, comps }: {
+function PremiumHealthCard({ score, gsc, ga4, multiPs, monthLabel, prevScore, prevMonthLabel, changeReason, comps, aiTrafficTotal }: {
   score: number
   gsc: GSCTotals | undefined
   ga4: Partial<GA4Totals> | undefined
@@ -1583,9 +1583,19 @@ function PremiumHealthCard({ score, gsc, ga4, multiPs, monthLabel, prevScore, pr
   prevMonthLabel?: string
   changeReason?: string | null
   comps?: { label: string; value: number; score: number }[]
+  aiTrafficTotal?: number
 }) {
   const C = 2 * Math.PI * 50 // circumference ~314
   const offset = C * (1 - Math.min(score, 100) / 100)
+  const scoreComps = comps ?? []
+  const keywordIndex = scoreComps.findIndex(c => c.label === "Keyword Rankings")
+  const displayComps = scoreComps.some(c => c.label === "AI Visibility")
+    ? scoreComps
+    : [
+        ...scoreComps.slice(0, keywordIndex < 0 ? scoreComps.length : keywordIndex),
+        { label: "AI Visibility", value: aiTrafficTotal ?? 0, score: (aiTrafficTotal ?? 0) > 0 ? 80 : 20 },
+        ...scoreComps.slice(keywordIndex < 0 ? scoreComps.length : keywordIndex),
+      ]
 
   const band =
     score >= 85 ? { label: "Excellent",        gradA: "#4ade80", gradB: "#16a34a", bg: "linear-gradient(145deg,#dcfce7,#f0fdf4,#fff)", pill: "bg-green-50 text-green-700 border-green-200",  bar: "#16a34a", ringColor: "#16a34a" } :
@@ -1748,7 +1758,7 @@ function PremiumHealthCard({ score, gsc, ga4, multiPs, monthLabel, prevScore, pr
           {/* Score breakdown — what is driving / dragging the score */}
           {comps && comps.length > 0 && (
             <div className="border border-slate-100 rounded-lg overflow-hidden">
-              {comps.map((c, i) => {
+              {displayComps.map((c, i) => {
                 const isGood = c.score >= 70
                 const isWarn = c.score >= 40 && c.score < 70
                 const dot = isGood ? "#16a34a" : isWarn ? "#d97706" : "#dc2626"
@@ -1757,6 +1767,7 @@ function PremiumHealthCard({ score, gsc, ga4, multiPs, monthLabel, prevScore, pr
                   : c.label === "Click-Through Rate" ? `${c.value.toFixed(2)}%`
                   : c.label === "Traffic Growth" || c.label === "Visitor Growth" ? `${c.value >= 0 ? "+" : ""}${c.value.toFixed(1)}%`
                   : c.label === "Engagement Rate" ? `${c.value.toFixed(0)}%`
+                  : c.label === "AI Visibility" ? (c.value > 0 ? `${c.value.toLocaleString()} sessions` : "None yet")
                   : c.label === "Backlinks" ? `${Math.round(c.value)} built`
                   : c.label === "Technical SEO" ? `${Math.round(c.value)} checks passed`
                   : `${c.value.toFixed(0)}`
@@ -1811,6 +1822,7 @@ export default function ClientDashboard() {
   const [monthlyScore, setMonthlyScore] = useState<{
     score: number; label: string; color: string
     comps: { label: string; value: number; score: number }[]
+    aiTrafficTotal: number
     prevScore: number | null; monthLabel: string; prevMonthLabel: string
     changeReason: string | null
   } | null>(null)
@@ -2004,6 +2016,7 @@ export default function ClientDashboard() {
       setMonthlyScore({
         score: currH.score, label: currH.label, color: currH.color,
         comps: currH.comps,
+        aiTrafficTotal: cai?.total ?? 0,
         prevScore: prevH.score,
         monthLabel, prevMonthLabel,
         changeReason,
@@ -2350,6 +2363,7 @@ export default function ClientDashboard() {
                   prevMonthLabel={monthlyScore?.prevMonthLabel}
                   changeReason={monthlyScore?.changeReason}
                   comps={monthlyScore?.comps}
+                  aiTrafficTotal={monthlyScore?.aiTrafficTotal}
                 />
 
 
