@@ -6,6 +6,7 @@ import { DATE_PRESETS } from "@/lib/dateRange"
 import { calcWeeklyBenchmarks } from "@/lib/benchmarks"
 import { getBacklinkPeriod } from "@/lib/backlink-months"
 import { calculateKeywordRankingScore } from "@/lib/keyword-ranking-score"
+import { calculateAveragePositionScore } from "@/lib/average-position-score"
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -191,7 +192,7 @@ function calcHealthScore(gsc: GSCTotals | undefined, ga4: Partial<GA4Totals> | u
     weighted += ctrScore * 10; totalWeight += 10
 
     // Position scoring — position 21-30 is still indexing, not failing
-    const posScore = gsc.position <= 3 ? 100 : gsc.position <= 5 ? 85 : gsc.position <= 10 ? 68 : gsc.position <= 20 ? 50 : gsc.position <= 30 ? 45 : gsc.position <= 50 ? 25 : 12
+    const posScore = Math.round(calculateAveragePositionScore(gsc.position))
     comps.push({ label: "Average Position", value: gsc.position, score: posScore })
     weighted += posScore * 12; totalWeight += 12
 
@@ -971,7 +972,7 @@ function KeywordRankingsPanel({ history, brand, brandText }: { history: KwHistor
   const previousRankedCount = prev ? keywords.filter(kw => tracked(kw, prev) && data[kw][prev] !== null).length : 0
   const improvedPct = previousRankedCount > 0 ? (improved / previousRankedCount) * 100 : 50
   const top10Pct = curStats.ranked > 0 ? (curStats.top10 / curStats.ranked) * 100 : 0
-  const positionScore = curStats.avg !== null ? Math.max(0, Math.min(100, 100 - (curStats.avg - 1) * 1.5)) : 0
+  const positionScore = curStats.avg !== null ? calculateAveragePositionScore(curStats.avg) : 0
   const rankingScore = curStats.ranked > 0
     ? Math.round(top10Pct * 0.45 + positionScore * 0.35 + Math.min(improvedPct, 100) * 0.2)
     : 0
@@ -3901,7 +3902,7 @@ export default function ClientDashboard() {
                   const top10Pct = withRanks.length > 0 ? (top10.length / withRanks.length) * 100 : 0
                   const hasPrevData = rankings.filter(r => r.prevRank !== null).length > 0
                   const improvedPct = hasPrevData ? (improved.length / rankings.filter(r => r.prevRank !== null).length) * 100 : 50
-                  const posScore = avgPos > 0 ? Math.max(0, Math.min(100, 100 - (avgPos - 1) * 1.5)) : 0
+                  const posScore = calculateAveragePositionScore(avgPos)
                   const rhs = withRanks.length > 0 ? Math.round(top10Pct * 0.45 + posScore * 0.35 + Math.min(improvedPct, 100) * 0.2) : 0
                   const rhsLabel = rhs >= 80 ? "Excellent" : rhs >= 60 ? "Good" : rhs >= 40 ? "Fair" : withRanks.length === 0 ? "No Data" : "Needs Work"
                   const rhsColor = rhs >= 80 ? "#16a34a" : rhs >= 60 ? "#2563eb" : rhs >= 40 ? "#d97706" : "#dc2626"
