@@ -2475,8 +2475,35 @@ export default function ClientDashboard() {
                     return { bench: targetLabel, status: s as BenchmarkInfo["status"], ...colors[s], insight }
                   }
 
-                  const trafficGrowthPct = gsc.prevClicks > 0 ? pct(gsc.clicks, gsc.prevClicks) : null
+                  const monthlyTrafficGrowth = monthlyScore?.comps.find(c => c.label === "Traffic Growth")
+                  const trafficGrowthPct = monthlyTrafficGrowth?.value ?? (gsc.prevClicks > 0 ? pct(gsc.clicks, gsc.prevClicks) : null)
                   const visitorGrowthPct = ga4 && (ga4.prevUsers ?? 0) > 0 ? pct(ga4.users, ga4.prevUsers ?? 0) : null
+                  const trafficGrowthInfo: BenchmarkInfo = monthlyTrafficGrowth
+                    ? (() => {
+                        const status: BenchmarkInfo["status"] = monthlyTrafficGrowth.score >= 70
+                          ? "Excellent"
+                          : monthlyTrafficGrowth.score >= 65
+                            ? "Good"
+                            : monthlyTrafficGrowth.score >= 50
+                              ? "Average"
+                              : "Poor"
+                        const colors: Record<BenchmarkInfo["status"], { statusColor: string; statusBg: string }> = {
+                          Excellent: { statusColor: "#15803d", statusBg: "#dcfce7" },
+                          Good: { statusColor: "#0369a1", statusBg: "#dbeafe" },
+                          Average: { statusColor: "#c2410c", statusBg: "#ffedd5" },
+                          Poor: { statusColor: "#b91c1c", statusBg: "#fee2e2" },
+                        }
+                        return {
+                          bench: ">10% / score period",
+                          status,
+                          ...colors[status],
+                          insight: `Traffic grew ${monthlyTrafficGrowth.value.toFixed(1)}% in the period used for the overall score.`,
+                        }
+                      })()
+                    : wbToInfo(wbTraffic, "≥1.63%/7d",
+                        wbTraffic.status === "achieved" ? `Traffic grew ${trafficGrowthPct?.toFixed(1)}% — on track with the weekly target (7% monthly).`
+                        : wbTraffic.status === "no_data" ? "No previous period data to compare."
+                        : `Traffic ${trafficGrowthPct !== null && trafficGrowthPct < 0 ? `dipped ${Math.abs(trafficGrowthPct).toFixed(1)}%` : `grew only ${trafficGrowthPct?.toFixed(1)}%`} — slight variance from target, being monitored.`)
 
                   const benchRows: { label: string; yours: string; target: string; info: BenchmarkInfo }[] = [
                     {
@@ -2488,12 +2515,9 @@ export default function ClientDashboard() {
                     },
                     { label: "Google Ranking", yours: gsc.position.toFixed(1), target: "Top 10", info: getKpiBench("position", gsc.position) },
                     {
-                      label: "Traffic Growth", target: "≥ 1.63% / 7 days",
+                      label: "Traffic Growth", target: monthlyTrafficGrowth ? ">10% / score period" : "≥ 1.63% / 7 days",
                       yours: trafficGrowthPct !== null ? `${trafficGrowthPct > 0 ? "+" : ""}${trafficGrowthPct.toFixed(1)}%` : "—",
-                      info: wbToInfo(wbTraffic, "≥1.63%/7d",
-                        wbTraffic.status === "achieved"    ? `Traffic grew ${trafficGrowthPct?.toFixed(1)}% — on track with the weekly target (7% monthly).`
-                        : wbTraffic.status === "no_data"    ? "No previous period data to compare."
-                        : `Traffic ${trafficGrowthPct !== null && trafficGrowthPct < 0 ? `dipped ${Math.abs(trafficGrowthPct).toFixed(1)}%` : `grew only ${trafficGrowthPct?.toFixed(1)}%`} — slight variance from target, being monitored.`),
+                      info: trafficGrowthInfo,
                     },
                     ...(ga4 && wbVisitors ? [{
                       label: "Visitor Growth", target: "9.33%–11.67% / 7 days",
