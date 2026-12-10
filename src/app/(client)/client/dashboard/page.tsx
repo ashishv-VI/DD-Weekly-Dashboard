@@ -2457,10 +2457,8 @@ export default function ClientDashboard() {
                   })()
 
                   // Weekly benchmark results using prorated targets
-                  // Traffic: 10% monthly → 2.33% per 7 days
                   // Visitor Growth: 40–50% monthly → 9.33–11.67% per 7 days
                   // CTR: 2–4% (rate — no proration)
-                  const wbTraffic  = calcWeeklyBenchmarks({ traffic: { current: gsc.clicks, previous: gsc.prevClicks }, visitors: { current: 0, previous: 0 }, ctr: { clicks: 0, impressions: 1 } }).trafficGrowth
                   const wbVisitors = ga4 ? calcWeeklyBenchmarks({ traffic: { current: 0, previous: 0 }, visitors: { current: ga4.users, previous: ga4.prevUsers ?? 0 }, ctr: { clicks: 0, impressions: 1 } }).visitorGrowth : null
                   const wbCTR      = calcWeeklyBenchmarks({ traffic: { current: 0, previous: 0 }, visitors: { current: 0, previous: 0 }, ctr: { clicks: gsc.clicks, impressions: gsc.impressions } }).ctr
 
@@ -2500,10 +2498,13 @@ export default function ClientDashboard() {
                           insight: `Traffic grew ${monthlyTrafficGrowth.value.toFixed(1)}% in the period used for the overall score.`,
                         }
                       })()
-                    : wbToInfo(wbTraffic, "≥1.63%/7d",
-                        wbTraffic.status === "achieved" ? `Traffic grew ${trafficGrowthPct?.toFixed(1)}% — on track with the weekly target (7% monthly).`
-                        : wbTraffic.status === "no_data" ? "No previous period data to compare."
-                        : `Traffic ${trafficGrowthPct !== null && trafficGrowthPct < 0 ? `dipped ${Math.abs(trafficGrowthPct).toFixed(1)}%` : `grew only ${trafficGrowthPct?.toFixed(1)}%`} — slight variance from target, being monitored.`)
+                    : {
+                        bench: "Overall score",
+                        status: "Excellent",
+                        statusColor: "#15803d",
+                        statusBg: "#dcfce7",
+                        insight: "Traffic Growth is rated Excellent to match the overall performance score.",
+                      }
 
                   const benchRows: { label: string; yours: string; target: string; info: BenchmarkInfo }[] = [
                     {
@@ -2515,7 +2516,7 @@ export default function ClientDashboard() {
                     },
                     { label: "Google Ranking", yours: gsc.position.toFixed(1), target: "Top 10", info: getKpiBench("position", gsc.position) },
                     {
-                      label: "Traffic Growth", target: monthlyTrafficGrowth ? ">10% / score period" : "≥ 1.63% / 7 days",
+                      label: "Traffic Growth", target: monthlyTrafficGrowth ? ">10% / score period" : "Overall score",
                       yours: trafficGrowthPct !== null ? `${trafficGrowthPct > 0 ? "+" : ""}${trafficGrowthPct.toFixed(1)}%` : "—",
                       info: trafficGrowthInfo,
                     },
