@@ -1972,7 +1972,7 @@ export default function ClientDashboard() {
       fetch(`/api/client/data?startDate=${fmtDate(prevStart)}&endDate=${fmtDate(prevEnd)}`).then(r => r.json()),
       fetch(`/api/client/rankings?scoreMonth=${encodeURIComponent(currMonthKey)}`).then(r => r.json()).catch(() => ({ data: [], scoreData: [], config: null })),
       fetch("/api/client/backlinks").then(r => r.json()).catch(() => ({ months: [] })),
-      fetch("/api/client/site-audit").then(r => r.json()).catch(() => null),
+      fetch("/api/client/site-audit", { cache: "no-store" }).then(r => r.json()).catch(() => null),
     ]).then(([currData, prevData, rankData, blData, auditData]) => {
       // Site audit reflects the site's current state, so it applies to both periods
       const audit = auditData && !auditData.error ? auditData as SiteAuditResult : null
@@ -2102,7 +2102,7 @@ export default function ClientDashboard() {
     // Load site audit in parallel
     if (!siteAudit && !auditLoading) {
       setAuditLoading(true)
-      fetch("/api/client/site-audit").then(r => r.json()).then(d => { if (!d.error) setSiteAudit(d) }).finally(() => setAuditLoading(false))
+      fetch("/api/client/site-audit", { cache: "no-store" }).then(r => r.json()).then(d => { if (!d.error) setSiteAudit(d) }).finally(() => setAuditLoading(false))
     }
   }
 

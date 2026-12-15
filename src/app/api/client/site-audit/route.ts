@@ -151,5 +151,7 @@ export async function GET() {
     sitemap: { status: sitemapStatus, urlCount, checks: sitemapChecks },
     schema: { status: schemaStatus, types: schemaTypes, checks: schemaChecks },
   }
-  return NextResponse.json(result)
+  return NextResponse.json(result, {
+    headers: { "Cache-Control": "no-store, max-age=0" },
+  })
 }
