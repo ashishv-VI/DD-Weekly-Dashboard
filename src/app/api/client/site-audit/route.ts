@@ -5,12 +5,12 @@ import { verifyClientToken, COOKIE_NAME } from "@/lib/auth/client-auth"
 import { db } from "@/lib/db"
 import { clients } from "@/lib/db/schema"
 import { eq } from "drizzle-orm"
+import { getSitemapCandidates, isSiteWideCrawlBlocked, type SiteAuditCheck, type SiteAuditCheckStatus } from "@/lib/site-audit"
 
-interface AuditCheck { label: string; detail: string; status: "ok" | "warn" | "fail" }
 interface SiteAuditResult {
-  robots: { status: "ok" | "warn" | "fail"; checks: AuditCheck[] }
-  sitemap: { status: "ok" | "warn" | "fail"; urlCount: number; checks: AuditCheck[] }
-  schema: { status: "ok" | "warn" | "fail"; types: string[]; checks: AuditCheck[] }
+  robots: { status: SiteAuditCheckStatus; checks: SiteAuditCheck[] }
+  sitemap: { status: SiteAuditCheckStatus; urlCount: number; checks: SiteAuditCheck[] }
+  schema: { status: SiteAuditCheckStatus; types: string[]; checks: SiteAuditCheck[] }
 }
 
 export async function GET() {
@@ -25,108 +25,126 @@ export async function GET() {
   const base = client.domain.startsWith("http") ? client.domain : `https://${client.domain}`
   const origin = base.replace(/\/$/, "")
 
-  const [robotsRes, sitemapRes, htmlRes] = await Promise.allSettled([
+  const [robotsRes, htmlRes] = await Promise.allSettled([
     fetch(`${origin}/robots.txt`, { headers: { "User-Agent": "Googlebot" }, signal: AbortSignal.timeout(8000) }),
-    fetch(`${origin}/sitemap.xml`, { headers: { "User-Agent": "Googlebot" }, signal: AbortSignal.timeout(8000) }),
     fetch(`${origin}/`, { headers: { "User-Agent": "Googlebot" }, signal: AbortSignal.timeout(8000) }),
   ])
 
   // ── Robots.txt ──────────────────────────────────────────────────────────────
-  const robotsChecks: AuditCheck[] = []
+  const robotsChecks: SiteAuditCheck[] = []
   let robotsText = ""
   if (robotsRes.status === "fulfilled" && robotsRes.value.ok) {
     robotsText = await robotsRes.value.text()
-    robotsChecks.push({ label: "Google can find and visit your site", detail: "No pages are accidentally hidden from Google.", status: "ok" })
-
-    const blocksAll = /User-agent:\s*\*[\s\S]*?Disallow:\s*\/(?!\S)/i.test(robotsText)
-    if (blocksAll) {
+    if (/<(?:!doctype\s+html|html\b)/i.test(robotsText)) {
+      robotsChecks.push({ label: "Could not verify robots.txt", detail: "The server returned an HTML challenge instead of robots.txt contents, so crawl rules could not be checked.", status: "info" })
+    } else if (isSiteWideCrawlBlocked(robotsText)) {
       robotsChecks.push({ label: "Google is blocked from your entire site", detail: "Your robots.txt has 'Disallow: /' which prevents Google from indexing anything.", status: "fail" })
     } else {
-      robotsChecks.push({ label: "Important pages are accessible", detail: "Your key pages are open for Google to crawl.", status: "ok" })
+      robotsChecks.push({ label: "No site-wide crawl block found", detail: "Your robots.txt does not disallow the entire site.", status: "ok" })
     }
-
-    const hasSitemap = /sitemap/i.test(robotsText)
-    robotsChecks.push(hasSitemap
-      ? { label: "Sitemap is linked here", detail: "Google knows where to find your full list of pages.", status: "ok" }
-      : { label: "Sitemap not mentioned", detail: "Adding 'Sitemap: yourdomain.com/sitemap.xml' helps Google find all your pages faster.", status: "warn" }
-    )
+    if (!/<(?:!doctype\s+html|html\b)/i.test(robotsText)) {
+      robotsChecks.push({ label: "Sitemap discovery", detail: /sitemap\s*:/i.test(robotsText) ? "A sitemap is declared in robots.txt." : "No sitemap is declared in robots.txt; common sitemap locations will also be checked.", status: "info" })
+    }
+  } else if (robotsRes.status === "fulfilled" && robotsRes.value.status === 404) {
+    robotsChecks.push({ label: "No robots.txt file", detail: "This is optional. Google can crawl by default when no robots.txt is present.", status: "info" })
+  } else if (robotsRes.status === "fulfilled") {
+    robotsChecks.push({ label: "Could not verify robots.txt", detail: `The server returned HTTP ${robotsRes.value.status}; this does not confirm that robots.txt is missing.`, status: "info" })
   } else {
-    robotsChecks.push(
-      { label: "Robots.txt file is missing", detail: "Google will use default rules, but having one gives you more control.", status: "warn" },
-      { label: "Cannot verify page access rules", detail: "Without a robots.txt, there may be accidental blocks.", status: "warn" }
-    )
+    robotsChecks.push({ label: "Could not verify robots.txt", detail: "The audit request failed before it could read the response, so crawl rules could not be confirmed.", status: "info" })
   }
-  const robotsStatus: "ok" | "warn" | "fail" = robotsChecks.some(c => c.status === "fail") ? "fail" : robotsChecks.some(c => c.status === "warn") ? "warn" : "ok"
+  const getStatus = (checks: SiteAuditCheck[]): SiteAuditCheckStatus =>
+    checks.some(c => c.status === "fail") ? "fail" : checks.some(c => c.status === "warn") ? "warn" : checks.some(c => c.status === "ok") ? "ok" : "info"
+  const robotsStatus = getStatus(robotsChecks)
 
   // ── Sitemap ──────────────────────────────────────────────────────────────────
-  const sitemapChecks: AuditCheck[] = []
+  const sitemapChecks: SiteAuditCheck[] = []
   let urlCount = 0
-  if (sitemapRes.status === "fulfilled" && sitemapRes.value.ok) {
-    const xml = await sitemapRes.value.text()
-    const matches = xml.match(/<loc>/g)
+  const sitemapCandidates = getSitemapCandidates(origin, robotsText)
+  const sitemapResults = await Promise.allSettled(sitemapCandidates.map(async url => {
+    const response = await fetch(url, { headers: { "User-Agent": "Googlebot" }, signal: AbortSignal.timeout(8000) })
+    return { url, status: response.status, xml: response.ok ? await response.text() : null }
+  }))
+  const availableSitemaps = sitemapResults.flatMap(result =>
+    result.status === "fulfilled" && result.value.status >= 200 && result.value.status < 300 && result.value.xml !== null
+      ? [{ url: result.value.url, xml: result.value.xml }]
+      : []
+  )
+  const htmlChallenges = availableSitemaps.filter(({ xml }) => /<(?:!doctype\s+html|html\b)/i.test(xml))
+  const parseableSitemaps = availableSitemaps.filter(({ xml }) => !/<(?:!doctype\s+html|html\b)/i.test(xml))
+  const validSitemap = parseableSitemaps.find(({ xml }) => /<(?:[\w.-]+:)?(?:urlset|sitemapindex)\b/i.test(xml))
+  const sitemap = validSitemap ?? parseableSitemaps[0]
+  if (sitemap) {
+    const { xml } = sitemap
+    const matches = xml.match(/<(?:[\w.-]+:)?loc\b/gi)
     urlCount = matches ? matches.length : 0
-    sitemapChecks.push({ label: "Sitemap exists and is working", detail: `Found at ${origin}/sitemap.xml — ${urlCount} pages listed.`, status: "ok" })
-    const isValidXml = xml.trim().startsWith("<?xml") || xml.includes("<urlset") || xml.includes("<sitemapindex")
+    sitemapChecks.push({ label: "Sitemap exists and is working", detail: `Found at ${sitemap.url} — ${urlCount} entries listed.`, status: "ok" })
+    const isValidXml = /<(?:[\w.-]+:)?(?:urlset|sitemapindex)\b/i.test(xml)
     sitemapChecks.push(isValidXml
       ? { label: "Format is correct", detail: "Google can read it without any errors.", status: "ok" }
-      : { label: "Sitemap format has issues", detail: "The XML structure may not be valid. Google could struggle to read it.", status: "warn" }
+      : { label: "Sitemap format has issues", detail: "The response does not look like a valid sitemap XML document.", status: "fail" }
     )
-    const lastmodMatch = xml.match(/<lastmod>([^<]+)<\/lastmod>/)
-    if (lastmodMatch) {
-      const lastmod = new Date(lastmodMatch[1])
-      const daysSince = Math.floor((Date.now() - lastmod.getTime()) / 86400000)
-      sitemapChecks.push(daysSince > 30
-        ? { label: `Sitemap not updated in ${daysSince} days`, detail: "If you've added new pages recently, resubmit your sitemap in Google Search Console.", status: "warn" }
-        : { label: "Sitemap is up to date", detail: `Last updated ${daysSince} days ago — Google has your latest pages.`, status: "ok" }
-      )
-    } else {
-      sitemapChecks.push({ label: "No last-updated date in sitemap", detail: "Adding lastmod dates helps Google prioritise which pages to recrawl.", status: "warn" })
-    }
   } else {
-    sitemapChecks.push(
-      { label: "No sitemap found", detail: `Could not find a sitemap at ${origin}/sitemap.xml. This slows down Google's ability to discover all your pages.`, status: "fail" },
-      { label: "All pages may not be indexed", detail: "Without a sitemap, Google may miss some of your important pages.", status: "warn" }
+    const failedRequests = sitemapResults.filter(result => result.status === "rejected").length
+    const blockedResponses = sitemapResults.flatMap(result =>
+      result.status === "fulfilled" && result.value.status !== 404 ? [result.value.status] : []
     )
+    const wasBlocked = blockedResponses.length > 0 || htmlChallenges.length > 0
+    const failureDetail = wasBlocked
+      ? `The server blocked or challenged the audit request${blockedResponses.length > 0 ? ` (HTTP ${[...new Set(blockedResponses)].join(", ")})` : ""}; this does not confirm that the sitemap is missing.`
+      : failedRequests > 0
+        ? "The audit could not reach one or more sitemap locations, so it cannot confirm whether a sitemap exists."
+        : "A sitemap was not found at the checked locations. A sitemap can help discovery, but is optional and its absence does not prevent crawling."
+    sitemapChecks.push({
+      label: wasBlocked || failedRequests > 0 ? "Could not verify a sitemap" : "No sitemap found at checked locations",
+      detail: failureDetail,
+      status: "info",
+    })
   }
-  const sitemapStatus: "ok" | "warn" | "fail" = sitemapChecks.some(c => c.status === "fail") ? "fail" : sitemapChecks.some(c => c.status === "warn") ? "warn" : "ok"
+  const sitemapStatus = getStatus(sitemapChecks)
 
   // ── Schema ───────────────────────────────────────────────────────────────────
-  const schemaChecks: AuditCheck[] = []
+  const schemaChecks: SiteAuditCheck[] = []
   const schemaTypes: string[] = []
   if (htmlRes.status === "fulfilled" && htmlRes.value.ok) {
     const html = await htmlRes.value.text()
-    const scripts = [...html.matchAll(/<script[^>]+type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)]
-    if (scripts.length > 0) {
-      for (const s of scripts) {
-        try {
-          const parsed = JSON.parse(s[1])
-          const type = parsed["@type"]
-          if (type) schemaTypes.push(Array.isArray(type) ? type.join(", ") : type)
-        } catch {}
+    if (/<(?:!doctype\s+html|html\b)/i.test(html)) {
+      const scripts = [...html.matchAll(/<script[^>]+type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)]
+      if (scripts.length > 0) {
+        let invalidJson = false
+        for (const s of scripts) {
+          try {
+            const parsed = JSON.parse(s[1])
+            const records = Array.isArray(parsed) ? parsed : [parsed]
+            for (const record of records) {
+              const graph = record && typeof record === "object" ? (record as { "@graph"?: unknown })["@graph"] : undefined
+              for (const item of graph ? [record, ...(Array.isArray(graph) ? graph : [graph])] : [record]) {
+                const type = item && typeof item === "object" ? (item as { "@type"?: unknown })["@type"] : undefined
+                if (typeof type === "string") schemaTypes.push(type)
+                else if (Array.isArray(type)) schemaTypes.push(...type.filter((value): value is string => typeof value === "string"))
+              }
+            }
+          } catch {
+            invalidJson = true
+          }
+        }
+        schemaChecks.push({ label: "Structured data is present", detail: `Found: ${schemaTypes.join(", ") || "JSON-LD data"}.`, status: "ok" })
+        schemaChecks.push(invalidJson
+          ? { label: "Some structured data is invalid JSON", detail: "At least one JSON-LD script could not be parsed.", status: "fail" }
+          : { label: "Structured data is valid JSON", detail: "The JSON-LD scripts could be parsed successfully.", status: "ok" }
+        )
+      } else {
+        schemaChecks.push({ label: "No structured data detected", detail: "Structured data can enhance eligible search results, but it is optional and its absence does not prevent crawling or indexing.", status: "info" })
       }
-      schemaChecks.push({ label: "Business info code is present", detail: `Found: ${schemaTypes.join(", ") || "structured data"}. Google understands your site better.`, status: "ok" })
-      const hasLocal = schemaTypes.some(t => /LocalBusiness|AutoDealer|CarDealer|Store/i.test(t))
-      schemaChecks.push(hasLocal
-        ? { label: "Local business details found", detail: "Your address, phone, and hours are set up — good for local Google searches.", status: "ok" }
-        : { label: "No local business details", detail: "Adding your address, phone, and hours helps you appear in Google Maps and local searches.", status: "warn" }
-      )
-      const hasService = schemaTypes.some(t => /Service|Product|Offer/i.test(t))
-      schemaChecks.push(hasService
-        ? { label: "Service information found", detail: "Your services are described to Google — helps with specific search queries.", status: "ok" }
-        : { label: "Services not described to Google", detail: "Describing your services in structured code helps Google show you for more specific searches.", status: "warn" }
-      )
-      schemaChecks.push({ label: "No broken or invalid code", detail: "What's there is correctly formatted — no errors.", status: "ok" })
     } else {
-      schemaChecks.push(
-        { label: "No business info found", detail: "Your site doesn't tell Google what your business is or does — a missed opportunity.", status: "fail" },
-        { label: "Missing local business details", detail: "Adding your address, phone, and hours can help you appear in local Google searches and Maps.", status: "fail" },
-        { label: "No service descriptions", detail: "Describing your services helps Google match you to more specific searches.", status: "warn" }
-      )
+      schemaChecks.push({ label: "Could not check structured data", detail: "The server returned a non-HTML response for the homepage, so structured data could not be checked.", status: "info" })
     }
   } else {
-    schemaChecks.push({ label: "Could not check your homepage", detail: "The homepage was not accessible during this check.", status: "warn" })
+    const detail = htmlRes.status === "fulfilled"
+      ? `The server returned HTTP ${htmlRes.value.status}; structured data could not be verified.`
+      : "The audit request failed before it could read the homepage response, so structured data could not be verified."
+    schemaChecks.push({ label: "Could not check structured data", detail, status: "info" })
   }
-  const schemaStatus: "ok" | "warn" | "fail" = schemaChecks.some(c => c.status === "fail") ? "fail" : schemaChecks.some(c => c.status === "warn") ? "warn" : "ok"
+  const schemaStatus = getStatus(schemaChecks)
 
   const result: SiteAuditResult = {
     robots: { status: robotsStatus, checks: robotsChecks },

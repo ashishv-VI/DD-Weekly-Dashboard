@@ -7,6 +7,7 @@ import { calcWeeklyBenchmarks } from "@/lib/benchmarks"
 import { getBacklinkPeriod } from "@/lib/backlink-months"
 import { calculateKeywordRankingScore } from "@/lib/keyword-ranking-score"
 import { calculateAveragePositionScore } from "@/lib/average-position-score"
+import { calculateTechnicalSeoScore, type SiteAuditCheckStatus } from "@/lib/site-audit"
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -26,11 +27,12 @@ interface UserBreakdownRow { type: "new" | "returning"; sessions: number; users:
 interface PagePerformanceRow { landingPage: string; users: number; sessions: number; avgEngagementTime: number; conversions: number; engagementRate: number }
 interface PageSpeedMetrics { score: number; lcp: string; cls: string; fcp: string; tbt: string; si: string }
 interface PageSpeedData { mobile: PageSpeedMetrics; desktop: PageSpeedMetrics }
-interface AuditCheck { label: string; detail: string; status: "ok" | "warn" | "fail" }
+interface HealthScoreComponent { label: string; value: number; score: number; displayValue?: string }
+interface AuditCheck { label: string; detail: string; status: SiteAuditCheckStatus }
 interface SiteAuditResult {
-  robots: { status: "ok" | "warn" | "fail"; checks: AuditCheck[] }
-  sitemap: { status: "ok" | "warn" | "fail"; urlCount: number; checks: AuditCheck[] }
-  schema: { status: "ok" | "warn" | "fail"; types: string[]; checks: AuditCheck[] }
+  robots: { status: SiteAuditCheckStatus; checks: AuditCheck[] }
+  sitemap: { status: SiteAuditCheckStatus; urlCount: number; checks: AuditCheck[] }
+  schema: { status: SiteAuditCheckStatus; types: string[]; checks: AuditCheck[] }
 }
 interface MultiPageSpeed { path: string; name: string; mobile: PageSpeedMetrics; desktop: PageSpeedMetrics }
 interface ApiData {
@@ -180,7 +182,7 @@ function downloadCSV(filename: string, headers: string[], rows: (string | number
 // ─── Health Score ─────────────────────────────────────────────────────────────
 
 function calcHealthScore(gsc: GSCTotals | undefined, ga4: Partial<GA4Totals> | undefined, aiTraffic: AITrafficData | null | undefined, rankingRows: RankingRow[] = [], backlinks?: { current: number | null; previous: number | null }, siteAudit?: SiteAuditResult | null) {
-  const comps: { label: string; value: number; score: number }[] = []
+  const comps: HealthScoreComponent[] = []
   let weighted = 0, totalWeight = 0
 
   if (gsc && gsc.impressions > 0) {
@@ -250,11 +252,15 @@ function calcHealthScore(gsc: GSCTotals | undefined, ga4: Partial<GA4Totals> | u
   // Technical SEO — crawlability (robots.txt), indexability (sitemap) and structured data
   if (siteAudit) {
     const checks = [...siteAudit.robots.checks, ...siteAudit.sitemap.checks, ...siteAudit.schema.checks]
-    if (checks.length > 0) {
-      const passed = checks.filter(c => c.status === "ok").length
-      const techScore = Math.round(checks.reduce((s, c) => s + (c.status === "ok" ? 100 : c.status === "warn" ? 50 : 0), 0) / checks.length)
-      comps.push({ label: "Technical SEO", value: passed, score: techScore })
-      weighted += techScore * 10; totalWeight += 10
+    const technicalScore = calculateTechnicalSeoScore(checks)
+    if (technicalScore.score !== null) {
+      comps.push({
+        label: "Technical SEO",
+        value: technicalScore.passed,
+        score: technicalScore.score,
+        displayValue: `${technicalScore.passed}/${technicalScore.assessed} checks passed`,
+      })
+      weighted += technicalScore.score * 10; totalWeight += 10
     }
   }
 
@@ -624,7 +630,7 @@ function ScoreRing({ score, color }: { score: number; color: string }) {
 }
 
 function HealthScoreCard({ score, label, color, comps, onTabClick }: {
-  score: number; label: string; color: string; comps: { label: string; value: number; score: number }[]
+  score: number; label: string; color: string; comps: HealthScoreComponent[]
   onTabClick?: (tab: TabKey) => void
 }) {
   function metricStatus(s: number) {
@@ -682,7 +688,7 @@ function HealthScoreCard({ score, label, color, comps, onTabClick }: {
                 title={tab ? `Click to view ${c.label} details` : undefined}
                 className={`rounded-xl border border-slate-200 bg-slate-50 p-3 transition-all ${tab && onTabClick ? "cursor-pointer hover:border-blue-300 hover:shadow-sm hover:bg-white" : ""}`}>
                 <div className="text-xs font-medium text-slate-500 mb-1.5">{c.label}</div>
-                <div className="text-xl font-bold text-slate-900 mb-2 leading-none">{formatVal(c.label, c.value)}</div>
+                <div className="text-xl font-bold text-slate-900 mb-2 leading-none">{c.displayValue ?? formatVal(c.label, c.value)}</div>
                 <div className="h-1.5 bg-slate-200 rounded-full mb-2">
                   <div className="h-full rounded-full transition-all" style={{ width: `${Math.min(c.score, 100)}%`, background: st.color }} />
                 </div>
@@ -1583,7 +1589,7 @@ function PremiumHealthCard({ score, gsc, ga4, multiPs, monthLabel, prevScore, pr
   prevScore?: number | null
   prevMonthLabel?: string
   changeReason?: string | null
-  comps?: { label: string; value: number; score: number }[]
+  comps?: HealthScoreComponent[]
   aiTrafficTotal?: number
 }) {
   const C = 2 * Math.PI * 50 // circumference ~314
@@ -1770,7 +1776,7 @@ function PremiumHealthCard({ score, gsc, ga4, multiPs, monthLabel, prevScore, pr
                   : c.label === "Engagement Rate" ? `${c.value.toFixed(0)}%`
                   : c.label === "AI Visibility" ? (c.value > 0 ? `${c.value.toLocaleString()} sessions` : "None yet")
                   : c.label === "Backlinks" ? `${Math.round(c.value)} built`
-                  : c.label === "Technical SEO" ? `${Math.round(c.value)} checks passed`
+                  : c.label === "Technical SEO" ? c.displayValue ?? `${Math.round(c.value)} checks passed`
                   : `${c.value.toFixed(0)}`
                 return (
                   <div key={c.label} className={`flex items-center gap-2 px-3 py-1.5 text-xs ${i < comps.length - 1 ? "border-b border-slate-50" : ""} ${!isGood && !isWarn ? "bg-red-50" : ""}`}>
@@ -1822,7 +1828,7 @@ export default function ClientDashboard() {
   const [rangePreset, setRangePreset] = useState("30d")
   const [monthlyScore, setMonthlyScore] = useState<{
     score: number; label: string; color: string
-    comps: { label: string; value: number; score: number }[]
+    comps: HealthScoreComponent[]
     aiTrafficTotal: number
     prevScore: number | null; monthLabel: string; prevMonthLabel: string
     changeReason: string | null
@@ -4160,15 +4166,15 @@ export default function ClientDashboard() {
 
             {/* ══════════════════════════════ SITE HEALTH ══════════════════════════════ */}
             {activeTab === "health" && (() => {
-              const auditStatusColor = (s: "ok"|"warn"|"fail") => s === "ok" ? { color: "#15803d", bg: "#dcfce7" } : s === "warn" ? { color: "#b45309", bg: "#fef3c7" } : { color: "#b91c1c", bg: "#fee2e2" }
-              const auditStatusLabel = (s: "ok"|"warn"|"fail") => s === "ok" ? "All Good" : s === "warn" ? "1 Issue" : "Action Needed"
-              const auditStatusIcon = (s: "ok"|"warn"|"fail") => s === "ok" ? "✅" : s === "warn" ? "⚠️" : "❌"
-              const checkIcon = (s: "ok"|"warn"|"fail") => s === "ok" ? "✅" : s === "warn" ? "⚠️" : "❌"
-              const checkStyle = (s: "ok"|"warn"|"fail") => s === "ok"
+              const auditStatusColor = (s: SiteAuditCheckStatus) => s === "ok" ? { color: "#15803d", bg: "#dcfce7" } : s === "warn" ? { color: "#b45309", bg: "#fef3c7" } : s === "info" ? { color: "#475569", bg: "#f1f5f9" } : { color: "#b91c1c", bg: "#fee2e2" }
+              const auditStatusLabel = (s: SiteAuditCheckStatus) => s === "ok" ? "All Good" : s === "warn" ? "Review" : s === "info" ? "Informational" : "Action Needed"
+              const checkIcon = (s: SiteAuditCheckStatus) => s === "ok" ? "✅" : s === "warn" ? "⚠️" : s === "info" ? "ℹ️" : "❌"
+              const checkStyle = (s: SiteAuditCheckStatus) => s === "ok"
                 ? "border-green-100 bg-green-50"
                 : s === "warn" ? "border-amber-100 bg-amber-50"
+                : s === "info" ? "border-slate-200 bg-slate-50"
                 : "border-red-100 bg-red-50"
-              const checkTextColor = (s: "ok"|"warn"|"fail") => s === "ok" ? "text-green-800" : s === "warn" ? "text-amber-800" : "text-red-800"
+              const checkTextColor = (s: SiteAuditCheckStatus) => s === "ok" ? "text-green-800" : s === "warn" ? "text-amber-800" : s === "info" ? "text-slate-700" : "text-red-800"
               const scoreChip = (score: number) => {
                 const c = score >= 90 ? "bg-green-100 text-green-700" : score >= 50 ? "bg-amber-100 text-amber-700" : "bg-red-100 text-red-700"
                 return <span className={`inline-flex items-center justify-center w-11 h-7 rounded-md text-sm font-bold tabular-nums ${c}`}>{score}</span>
@@ -4188,7 +4194,7 @@ export default function ClientDashboard() {
               const totalIssues = [
                 ...(multiPs.length > 0 ? multiPs.filter(p => p.mobile.score < 50) : []),
               ].length
-              const auditIssues = siteAudit ? [siteAudit.robots.status, siteAudit.sitemap.status, siteAudit.schema.status].filter(s => s !== "ok").length : 0
+              const auditIssues = siteAudit ? [siteAudit.robots.status, siteAudit.sitemap.status, siteAudit.schema.status].filter(s => s === "warn" || s === "fail").length : 0
 
               return (
               <div className="space-y-4 anim-card">

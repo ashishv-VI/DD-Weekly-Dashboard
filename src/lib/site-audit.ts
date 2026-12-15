@@ -1,0 +1,89 @@
+export type SiteAuditCheckStatus = "ok" | "warn" | "fail" | "info"
+
+export interface SiteAuditCheck {
+  label: string
+  detail: string
+  status: SiteAuditCheckStatus
+}
+
+export function isSiteWideCrawlBlocked(robotsText: string): boolean {
+  const groups: { agents: string[]; rules: { directive: string; value: string }[] }[] = []
+  let agents: string[] = []
+  let rules: { directive: string; value: string }[] = []
+
+  const saveGroup = () => {
+    if (agents.length > 0) groups.push({ agents, rules })
+    agents = []
+    rules = []
+  }
+
+  for (const rawLine of robotsText.split(/\r?\n/)) {
+    const line = rawLine.split("#", 1)[0].trim()
+    if (!line) continue
+
+    const separator = line.indexOf(":")
+    if (separator < 0) continue
+    const directive = line.slice(0, separator).trim().toLowerCase()
+    const value = line.slice(separator + 1).trim()
+
+    if (directive === "user-agent") {
+      if (rules.length > 0) saveGroup()
+      agents.push(value.toLowerCase())
+    } else if ((directive === "allow" || directive === "disallow") && agents.length > 0) {
+      rules.push({ directive, value })
+    }
+  }
+  saveGroup()
+
+  return groups.some(group => {
+    const appliesToGoogle = group.agents.some(agent => agent === "*" || agent === "googlebot")
+    const blocksRoot = group.rules.some(rule => rule.directive === "disallow" && rule.value === "/")
+    const allowsRoot = group.rules.some(rule => rule.directive === "allow" && rule.value === "/")
+    return appliesToGoogle && blocksRoot && !allowsRoot
+  })
+}
+
+export function getSitemapCandidates(origin: string, robotsText: string): string[] {
+  const base = new URL(origin)
+  const declaredUrls = robotsText
+    .split(/\r?\n/)
+    .map(line => line.match(/^\s*sitemap\s*:\s*(\S+)/i)?.[1])
+    .filter((url): url is string => Boolean(url))
+
+  const candidates = [...declaredUrls, "/sitemap.xml", "/sitemap_index.xml", "/sitemap-index.xml"]
+  const urls = new Set<string>()
+
+  for (const candidate of candidates) {
+    try {
+      const url = new URL(candidate, base)
+      if ((url.protocol === "http:" || url.protocol === "https:") && url.origin === base.origin) {
+        urls.add(url.toString())
+      }
+    } catch {
+      continue
+    }
+    if (urls.size >= 8) break
+  }
+
+  return [...urls]
+}
+
+export function calculateTechnicalSeoScore(checks: SiteAuditCheck[]): {
+  score: number | null
+  passed: number
+  assessed: number
+} {
+  const assessedChecks = checks.filter(check => check.status !== "info")
+  const passed = assessedChecks.filter(check => check.status === "ok").length
+  if (assessedChecks.length === 0) return { score: null, passed: 0, assessed: 0 }
+
+  const points = assessedChecks.reduce((total, check) => {
+    return total + (check.status === "ok" ? 100 : check.status === "warn" ? 50 : 0)
+  }, 0)
+
+  return {
+    score: Math.round(points / assessedChecks.length),
+    passed,
+    assessed: assessedChecks.length,
+  }
+}
