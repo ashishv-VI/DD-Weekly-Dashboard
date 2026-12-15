@@ -7,7 +7,7 @@ import { calcWeeklyBenchmarks } from "@/lib/benchmarks"
 import { getBacklinkPeriod } from "@/lib/backlink-months"
 import { calculateKeywordRankingScore } from "@/lib/keyword-ranking-score"
 import { calculateAveragePositionScore } from "@/lib/average-position-score"
-import { calculateTechnicalSeoScore, normalizeSiteAuditResult, type SiteAuditCheckStatus, type SiteAuditResult } from "@/lib/site-audit"
+import { normalizeSiteAuditResult, type SiteAuditCheckStatus, type SiteAuditResult } from "@/lib/site-audit"
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -27,7 +27,7 @@ interface UserBreakdownRow { type: "new" | "returning"; sessions: number; users:
 interface PagePerformanceRow { landingPage: string; users: number; sessions: number; avgEngagementTime: number; conversions: number; engagementRate: number }
 interface PageSpeedMetrics { score: number; lcp: string; cls: string; fcp: string; tbt: string; si: string }
 interface PageSpeedData { mobile: PageSpeedMetrics; desktop: PageSpeedMetrics }
-interface HealthScoreComponent { label: string; value: number; score: number; displayValue?: string }
+interface HealthScoreComponent { label: string; value: number; score: number }
 interface MultiPageSpeed { path: string; name: string; mobile: PageSpeedMetrics; desktop: PageSpeedMetrics }
 interface ApiData {
   gsc?: { totals: GSCTotals; daily: DailyRow[] } | null
@@ -175,7 +175,7 @@ function downloadCSV(filename: string, headers: string[], rows: (string | number
 
 // ─── Health Score ─────────────────────────────────────────────────────────────
 
-function calcHealthScore(gsc: GSCTotals | undefined, ga4: Partial<GA4Totals> | undefined, aiTraffic: AITrafficData | null | undefined, rankingRows: RankingRow[] = [], backlinks?: { current: number | null; previous: number | null }, siteAudit?: SiteAuditResult | null) {
+function calcHealthScore(gsc: GSCTotals | undefined, ga4: Partial<GA4Totals> | undefined, aiTraffic: AITrafficData | null | undefined, rankingRows: RankingRow[] = [], backlinks?: { current: number | null; previous: number | null }) {
   const comps: HealthScoreComponent[] = []
   let weighted = 0, totalWeight = 0
 
@@ -243,21 +243,6 @@ function calcHealthScore(gsc: GSCTotals | undefined, ga4: Partial<GA4Totals> | u
     weighted += blScore * 12; totalWeight += 12
   }
 
-  // Only include Technical SEO in the headline score when checks were verifiable.
-  const checks = siteAudit
-    ? [...siteAudit.robots.checks, ...siteAudit.sitemap.checks, ...siteAudit.schema.checks]
-    : []
-  const technicalScore = calculateTechnicalSeoScore(checks)
-  if (technicalScore.score !== null) {
-    comps.push({
-      label: "Technical SEO",
-      value: technicalScore.passed,
-      score: technicalScore.score,
-      displayValue: `${technicalScore.passed}/${technicalScore.assessed} checks passed`,
-    })
-    weighted += technicalScore.score * 10; totalWeight += 10
-  }
-
   const score = totalWeight > 0 ? Math.round(weighted / totalWeight) : 0
   const label = score >= 85 ? "Excellent" : score >= 70 ? "Good" : score >= 50 ? "Fair" : "Needs Work"
   const color = score >= 85 ? "#16a34a" : score >= 70 ? "#2563eb" : score >= 50 ? "#d97706" : "#dc2626"
@@ -288,7 +273,6 @@ function getScoreChangeReason(
   if (label === "Engagement Rate") return `Visitor engagement dropped to ${currValue.toFixed(0)}%`
   if (label === "Keyword Rankings") return `Keyword rankings weakened this month`
   if (label === "Backlinks") return `Fewer backlinks were built this month vs last month`
-  if (label === "Technical SEO") return `New technical SEO issues were found on the site`
   return `${label} performance declined`
 }
 
@@ -640,14 +624,12 @@ function HealthScoreCard({ score, label, color, comps, onTabClick }: {
     "Visitor Growth": "traffic",
     "Engagement Rate": "engagement",
     "AI Visibility": "ai",
-    "Technical SEO": "health",
   }
   function formatVal(lbl: string, value: number): string {
     if (lbl === "Click-Through Rate") return `${value.toFixed(2)}%`
     if (lbl === "Average Position") return value > 0 ? value.toFixed(1) : "—"
     if (lbl === "Traffic Growth" || lbl === "Visitor Growth") return `${value >= 0 ? "+" : ""}${value.toFixed(0)}%`
     if (lbl === "Engagement Rate") return `${value.toFixed(0)}%`
-    if (lbl === "Technical SEO") return `${value} checks passed`
     if (lbl === "AI Visibility") return value > 0 ? `${value.toLocaleString()} sessions` : "None yet"
     return String(value)
   }
@@ -682,7 +664,7 @@ function HealthScoreCard({ score, label, color, comps, onTabClick }: {
                 title={tab ? `Click to view ${c.label} details` : undefined}
                 className={`rounded-xl border border-slate-200 bg-slate-50 p-3 transition-all ${tab && onTabClick ? "cursor-pointer hover:border-blue-300 hover:shadow-sm hover:bg-white" : ""}`}>
                 <div className="text-xs font-medium text-slate-500 mb-1.5">{c.label}</div>
-                <div className="text-xl font-bold text-slate-900 mb-2 leading-none">{c.displayValue ?? formatVal(c.label, c.value)}</div>
+                <div className="text-xl font-bold text-slate-900 mb-2 leading-none">{formatVal(c.label, c.value)}</div>
                 <div className="h-1.5 bg-slate-200 rounded-full mb-2">
                   <div className="h-full rounded-full transition-all" style={{ width: `${Math.min(c.score, 100)}%`, background: st.color }} />
                 </div>
@@ -1770,7 +1752,6 @@ function PremiumHealthCard({ score, gsc, ga4, multiPs, monthLabel, prevScore, pr
                   : c.label === "Engagement Rate" ? `${c.value.toFixed(0)}%`
                   : c.label === "AI Visibility" ? (c.value > 0 ? `${c.value.toLocaleString()} sessions` : "None yet")
                   : c.label === "Backlinks" ? `${Math.round(c.value)} built`
-                  : c.label === "Technical SEO" ? c.displayValue ?? `${Math.round(c.value)} checks passed`
                   : `${c.value.toFixed(0)}`
                 return (
                   <div key={c.label} className={`flex items-center gap-2 px-3 py-1.5 text-xs ${i < displayComps.length - 1 ? "border-b border-slate-50" : ""} ${!isGood && !isWarn ? "bg-red-50" : ""}`}>
@@ -2004,13 +1985,13 @@ export default function ClientDashboard() {
       const cg4 = currData?.ga4?.totals as Partial<GA4Totals> | undefined
       const cai = currData?.aiTraffic as AITrafficData | null | undefined
       const blParam = currBL !== null ? { current: currBL, previous: prevBL } : undefined
-      const currH = calcHealthScore(cg, cg4, cai, scoreRankRows, blParam, audit)
+      const currH = calcHealthScore(cg, cg4, cai, scoreRankRows, blParam)
 
       // Calculate score for previous period (for comparison badge)
       const pg = prevData?.gsc?.totals as GSCTotals | undefined
       const pg4 = prevData?.ga4?.totals as Partial<GA4Totals> | undefined
       const pai = prevData?.aiTraffic as AITrafficData | null | undefined
-      const prevH = calcHealthScore(pg, pg4, pai, previousScoreRankRows, undefined, audit)
+      const prevH = calcHealthScore(pg, pg4, pai, previousScoreRankRows)
 
       const changeReason = getScoreChangeReason(currH.comps, prevH.comps)
 
