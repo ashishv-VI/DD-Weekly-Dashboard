@@ -5,13 +5,7 @@ import { verifyClientToken, COOKIE_NAME } from "@/lib/auth/client-auth"
 import { db } from "@/lib/db"
 import { clients } from "@/lib/db/schema"
 import { eq } from "drizzle-orm"
-import { getSitemapCandidates, isSiteWideCrawlBlocked, type SiteAuditCheck, type SiteAuditCheckStatus } from "@/lib/site-audit"
-
-interface SiteAuditResult {
-  robots: { status: SiteAuditCheckStatus; checks: SiteAuditCheck[] }
-  sitemap: { status: SiteAuditCheckStatus; urlCount: number; checks: SiteAuditCheck[] }
-  schema: { status: SiteAuditCheckStatus; types: string[]; checks: SiteAuditCheck[] }
-}
+import { getSitemapCandidates, isSiteWideCrawlBlocked, type SiteAuditCheck, type SiteAuditResult, type SiteAuditCheckStatus } from "@/lib/site-audit"
 
 export async function GET() {
   const cookieStore = await cookies()

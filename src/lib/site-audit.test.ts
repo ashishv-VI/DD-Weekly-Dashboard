@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { calculateTechnicalSeoScore, getSitemapCandidates, isSiteWideCrawlBlocked } from "./site-audit"
+import { calculateTechnicalSeoScore, getSitemapCandidates, isSiteWideCrawlBlocked, normalizeSiteAuditResult } from "./site-audit"
 
 describe("isSiteWideCrawlBlocked", () => {
   it("detects a wildcard rule that blocks the whole site", () => {
@@ -38,6 +38,17 @@ describe("getSitemapCandidates", () => {
 })
 
 describe("calculateTechnicalSeoScore", () => {
+  it("does not score legacy optional or unverified checks as failures", () => {
+    const result = calculateTechnicalSeoScore([
+      { label: "Robots.txt file is missing", detail: "", status: "warn" },
+      { label: "Cannot verify page access rules", detail: "", status: "warn" },
+      { label: "No sitemap found", detail: "", status: "fail" },
+      { label: "All pages may not be indexed", detail: "", status: "warn" },
+      { label: "Could not check your homepage", detail: "", status: "warn" },
+    ])
+    expect(result).toEqual({ score: null, passed: 0, assessed: 0 })
+  })
+
   it("does not penalize informational checks that are not technical requirements", () => {
     expect(calculateTechnicalSeoScore([
       { label: "Robots.txt is optional", detail: "", status: "info" },
@@ -58,5 +69,20 @@ describe("calculateTechnicalSeoScore", () => {
       { label: "Sitemap format", detail: "", status: "warn" },
       { label: "Entire site blocked", detail: "", status: "fail" },
     ])).toEqual({ score: 50, passed: 1, assessed: 3 })
+  })
+})
+
+describe("normalizeSiteAuditResult", () => {
+  it("converts stale legacy warnings into informational checks", () => {
+    const result = normalizeSiteAuditResult({
+      robots: { status: "warn", checks: [{ label: "Robots.txt file is missing", detail: "", status: "warn" }] },
+      sitemap: { status: "fail", urlCount: 0, checks: [{ label: "No sitemap found", detail: "", status: "fail" }] },
+      schema: { status: "warn", types: [], checks: [{ label: "Could not check your homepage", detail: "", status: "warn" }] },
+    })
+
+    expect(result.robots.status).toBe("info")
+    expect(result.sitemap.status).toBe("info")
+    expect(result.schema.status).toBe("info")
+    expect(result.sitemap.checks[0].status).toBe("info")
   })
 })

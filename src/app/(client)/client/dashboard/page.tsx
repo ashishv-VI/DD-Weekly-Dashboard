@@ -7,7 +7,7 @@ import { calcWeeklyBenchmarks } from "@/lib/benchmarks"
 import { getBacklinkPeriod } from "@/lib/backlink-months"
 import { calculateKeywordRankingScore } from "@/lib/keyword-ranking-score"
 import { calculateAveragePositionScore } from "@/lib/average-position-score"
-import { calculateTechnicalSeoScore, type SiteAuditCheckStatus } from "@/lib/site-audit"
+import { calculateTechnicalSeoScore, normalizeSiteAuditResult, type SiteAuditCheckStatus, type SiteAuditResult } from "@/lib/site-audit"
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -28,12 +28,6 @@ interface PagePerformanceRow { landingPage: string; users: number; sessions: num
 interface PageSpeedMetrics { score: number; lcp: string; cls: string; fcp: string; tbt: string; si: string }
 interface PageSpeedData { mobile: PageSpeedMetrics; desktop: PageSpeedMetrics }
 interface HealthScoreComponent { label: string; value: number; score: number; displayValue?: string }
-interface AuditCheck { label: string; detail: string; status: SiteAuditCheckStatus }
-interface SiteAuditResult {
-  robots: { status: SiteAuditCheckStatus; checks: AuditCheck[] }
-  sitemap: { status: SiteAuditCheckStatus; urlCount: number; checks: AuditCheck[] }
-  schema: { status: SiteAuditCheckStatus; types: string[]; checks: AuditCheck[] }
-}
 interface MultiPageSpeed { path: string; name: string; mobile: PageSpeedMetrics; desktop: PageSpeedMetrics }
 interface ApiData {
   gsc?: { totals: GSCTotals; daily: DailyRow[] } | null
@@ -1975,7 +1969,7 @@ export default function ClientDashboard() {
       fetch("/api/client/site-audit", { cache: "no-store" }).then(r => r.json()).catch(() => null),
     ]).then(([currData, prevData, rankData, blData, auditData]) => {
       // Site audit reflects the site's current state, so it applies to both periods
-      const audit = auditData && !auditData.error ? auditData as SiteAuditResult : null
+      const audit = auditData && !auditData.error ? normalizeSiteAuditResult(auditData as SiteAuditResult) : null
       if (audit) setSiteAudit(audit)
       const rnk = (rankData.data ?? []) as RankingRow[]
       const scoreRankRows = (rankData.scoreData ?? rnk) as RankingRow[]
@@ -2102,7 +2096,7 @@ export default function ClientDashboard() {
     // Load site audit in parallel
     if (!siteAudit && !auditLoading) {
       setAuditLoading(true)
-      fetch("/api/client/site-audit", { cache: "no-store" }).then(r => r.json()).then(d => { if (!d.error) setSiteAudit(d) }).finally(() => setAuditLoading(false))
+      fetch("/api/client/site-audit", { cache: "no-store" }).then(r => r.json()).then(d => { if (!d.error) setSiteAudit(normalizeSiteAuditResult(d as SiteAuditResult)) }).finally(() => setAuditLoading(false))
     }
   }
 

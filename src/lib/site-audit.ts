@@ -6,6 +6,49 @@ export interface SiteAuditCheck {
   status: SiteAuditCheckStatus
 }
 
+export interface SiteAuditResult {
+  robots: { status: SiteAuditCheckStatus; checks: SiteAuditCheck[] }
+  sitemap: { status: SiteAuditCheckStatus; urlCount: number; checks: SiteAuditCheck[] }
+  schema: { status: SiteAuditCheckStatus; types: string[]; checks: SiteAuditCheck[] }
+}
+
+const nonActionableLegacyLabels = new Set([
+  "Robots.txt file is missing",
+  "Cannot verify page access rules",
+  "Sitemap not mentioned",
+  "No sitemap found",
+  "All pages may not be indexed",
+  "No last-updated date in sitemap",
+  "No business info found",
+  "Missing local business details",
+  "No service descriptions",
+  "Could not check your homepage",
+])
+
+function getStatus(checks: SiteAuditCheck[]): SiteAuditCheckStatus {
+  if (checks.some(check => check.status === "fail")) return "fail"
+  if (checks.some(check => check.status === "warn")) return "warn"
+  if (checks.some(check => check.status === "ok")) return "ok"
+  return "info"
+}
+
+export function normalizeSiteAuditResult(result: SiteAuditResult): SiteAuditResult {
+  const normalizeChecks = (checks: SiteAuditCheck[]) => checks.map(check =>
+    nonActionableLegacyLabels.has(check.label) ? { ...check, status: "info" as const } : check
+  )
+
+  const robotsChecks = normalizeChecks(result.robots.checks)
+  const sitemapChecks = normalizeChecks(result.sitemap.checks)
+  const schemaChecks = normalizeChecks(result.schema.checks)
+
+  return {
+    ...result,
+    robots: { ...result.robots, status: getStatus(robotsChecks), checks: robotsChecks },
+    sitemap: { ...result.sitemap, status: getStatus(sitemapChecks), checks: sitemapChecks },
+    schema: { ...result.schema, status: getStatus(schemaChecks), checks: schemaChecks },
+  }
+}
+
 export function isSiteWideCrawlBlocked(robotsText: string): boolean {
   const groups: { agents: string[]; rules: { directive: string; value: string }[] }[] = []
   let agents: string[] = []
@@ -73,7 +116,9 @@ export function calculateTechnicalSeoScore(checks: SiteAuditCheck[]): {
   passed: number
   assessed: number
 } {
-  const assessedChecks = checks.filter(check => check.status !== "info")
+  const assessedChecks = checks.filter(check =>
+    check.status !== "info" && !nonActionableLegacyLabels.has(check.label)
+  )
   const passed = assessedChecks.filter(check => check.status === "ok").length
   if (assessedChecks.length === 0) return { score: null, passed: 0, assessed: 0 }
 
