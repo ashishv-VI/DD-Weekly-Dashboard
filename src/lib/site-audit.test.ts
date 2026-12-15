@@ -38,10 +38,6 @@ describe("getSitemapCandidates", () => {
 })
 
 describe("calculateTechnicalSeoScore", () => {
-  it("uses an explicit owner confirmation when automated checks are blocked", () => {
-    expect(calculateTechnicalSeoScore([], true)).toEqual({ score: 100, passed: 3, assessed: 3 })
-  })
-
   it("does not score legacy optional or unverified checks as failures", () => {
     const result = calculateTechnicalSeoScore([
       { label: "Robots.txt file is missing", detail: "", status: "warn" },
