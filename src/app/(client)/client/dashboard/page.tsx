@@ -1592,13 +1592,16 @@ function PremiumHealthCard({ score, gsc, ga4, multiPs, monthLabel, prevScore, pr
   const C = 2 * Math.PI * 50 // circumference ~314
   const offset = C * (1 - Math.min(score, 100) / 100)
   const scoreComps = comps ?? []
-  const keywordIndex = scoreComps.findIndex(c => c.label === "Keyword Rankings")
-  const displayComps = scoreComps.some(c => c.label === "AI Visibility")
+  const compsWithTechnicalSeo = scoreComps.some(c => c.label === "Technical SEO")
     ? scoreComps
+    : [...scoreComps, { label: "Technical SEO", value: 0, score: null, displayValue: "Not verified" }]
+  const keywordIndex = scoreComps.findIndex(c => c.label === "Keyword Rankings")
+  const displayComps = compsWithTechnicalSeo.some(c => c.label === "AI Visibility")
+    ? compsWithTechnicalSeo
     : [
-        ...scoreComps.slice(0, keywordIndex < 0 ? scoreComps.length : keywordIndex),
+        ...compsWithTechnicalSeo.slice(0, keywordIndex < 0 ? compsWithTechnicalSeo.length : keywordIndex),
         { label: "AI Visibility", value: aiTrafficTotal ?? 0, score: (aiTrafficTotal ?? 0) > 0 ? 80 : 20 },
-        ...scoreComps.slice(keywordIndex < 0 ? scoreComps.length : keywordIndex),
+        ...compsWithTechnicalSeo.slice(keywordIndex < 0 ? compsWithTechnicalSeo.length : keywordIndex),
       ]
 
   const band =
