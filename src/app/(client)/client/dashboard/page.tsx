@@ -175,7 +175,7 @@ function downloadCSV(filename: string, headers: string[], rows: (string | number
 
 // ─── Health Score ─────────────────────────────────────────────────────────────
 
-function calcHealthScore(gsc: GSCTotals | undefined, ga4: Partial<GA4Totals> | undefined, aiTraffic: AITrafficData | null | undefined, rankingRows: RankingRow[] = [], backlinks?: { current: number | null; previous: number | null }, siteAudit?: SiteAuditResult | null) {
+function calcHealthScore(gsc: GSCTotals | undefined, ga4: Partial<GA4Totals> | undefined, aiTraffic: AITrafficData | null | undefined, rankingRows: RankingRow[] = [], backlinks?: { current: number | null; previous: number | null }, siteAudit?: SiteAuditResult | null, technicalSeoOwnerConfirmed = false) {
   const comps: HealthScoreComponent[] = []
   let weighted = 0, totalWeight = 0
 
@@ -247,13 +247,15 @@ function calcHealthScore(gsc: GSCTotals | undefined, ga4: Partial<GA4Totals> | u
   const checks = siteAudit
     ? [...siteAudit.robots.checks, ...siteAudit.sitemap.checks, ...siteAudit.schema.checks]
     : []
-  const technicalScore = calculateTechnicalSeoScore(checks)
+  const technicalScore = calculateTechnicalSeoScore(checks, technicalSeoOwnerConfirmed)
   if (technicalScore.score !== null) {
     comps.push({
       label: "Technical SEO",
       value: technicalScore.passed,
       score: technicalScore.score,
-      displayValue: `${technicalScore.passed}/${technicalScore.assessed} checks passed`,
+      displayValue: technicalSeoOwnerConfirmed
+        ? "Owner verified"
+        : `${technicalScore.passed}/${technicalScore.assessed} checks passed`,
     })
     weighted += technicalScore.score * 10; totalWeight += 10
   } else {
@@ -1577,7 +1579,7 @@ function ScoreHistoryCard({ score }: { score: number }) {
 
 // ─── Premium Health Score Card ────────────────────────────────────────────────
 
-function PremiumHealthCard({ score, gsc, ga4, multiPs, monthLabel, prevScore, prevMonthLabel, changeReason, comps, aiTrafficTotal }: {
+function PremiumHealthCard({ score, gsc, ga4, multiPs, monthLabel, prevScore, prevMonthLabel, changeReason, comps, aiTrafficTotal, onConfirmTechnicalSeo }: {
   score: number
   gsc: GSCTotals | undefined
   ga4: Partial<GA4Totals> | undefined
@@ -1588,6 +1590,7 @@ function PremiumHealthCard({ score, gsc, ga4, multiPs, monthLabel, prevScore, pr
   changeReason?: string | null
   comps?: HealthScoreComponent[]
   aiTrafficTotal?: number
+  onConfirmTechnicalSeo?: () => void
 }) {
   const C = 2 * Math.PI * 50 // circumference ~314
   const offset = C * (1 - Math.min(score, 100) / 100)
@@ -1784,6 +1787,16 @@ function PremiumHealthCard({ score, gsc, ga4, multiPs, monthLabel, prevScore, pr
                     <span style={{ color: dot }} className="shrink-0">{icon}</span>
                     <span className="text-slate-600 flex-1 font-medium">{c.label}</span>
                     <span className="text-slate-500 tabular-nums">{valDisplay}</span>
+                    {c.label === "Technical SEO" && c.score === null && onConfirmTechnicalSeo && (
+                      <button
+                        type="button"
+                        onClick={onConfirmTechnicalSeo}
+                        title="Confirm that you have checked robots.txt and your sitemap"
+                        className="rounded border border-green-200 bg-green-50 px-2 py-1 text-[10px] font-semibold text-green-700 hover:bg-green-100"
+                      >
+                        Confirm 100
+                      </button>
+                    )}
                     <span className="tabular-nums font-semibold w-12 text-right" style={{ color: dot }}>{c.score === null ? "—" : `${c.score}/100`}</span>
                   </div>
                 )
@@ -1824,6 +1837,7 @@ function PremiumHealthCard({ score, gsc, ga4, multiPs, monthLabel, prevScore, pr
 export default function ClientDashboard() {
   const router = useRouter()
   const [client, setClient] = useState<ClientInfo | null>(null)
+  const [technicalSeoVerifiedFor, setTechnicalSeoVerifiedFor] = useState<string | null>(null)
   const [data, setData] = useState<ApiData | null>(null)
   const [loading, setLoading] = useState(true)
   const [rangePreset, setRangePreset] = useState("30d")
@@ -1876,7 +1890,17 @@ export default function ClientDashboard() {
 
   useEffect(() => {
     fetch("/api/client/me").then(r => { if (!r.ok) { router.push("/client/login"); return null }; return r.json() })
-      .then(d => { if (d) setClient(d) })
+      .then(d => {
+        if (!d) return
+        setClient(d)
+        try {
+          if (localStorage.getItem(`technical_seo_verified_${d.id}`) === "true") {
+            setTechnicalSeoVerifiedFor(d.id)
+          }
+        } catch (error) {
+          console.error("Could not load the saved Technical SEO confirmation", error)
+        }
+      })
       .catch(() => router.push("/client/login"))
   }, [router])
 
@@ -2011,13 +2035,14 @@ export default function ClientDashboard() {
       const cg4 = currData?.ga4?.totals as Partial<GA4Totals> | undefined
       const cai = currData?.aiTraffic as AITrafficData | null | undefined
       const blParam = currBL !== null ? { current: currBL, previous: prevBL } : undefined
-      const currH = calcHealthScore(cg, cg4, cai, scoreRankRows, blParam, audit)
+      const ownerConfirmed = technicalSeoVerifiedFor === client.id
+      const currH = calcHealthScore(cg, cg4, cai, scoreRankRows, blParam, audit, ownerConfirmed)
 
       // Calculate score for previous period (for comparison badge)
       const pg = prevData?.gsc?.totals as GSCTotals | undefined
       const pg4 = prevData?.ga4?.totals as Partial<GA4Totals> | undefined
       const pai = prevData?.aiTraffic as AITrafficData | null | undefined
-      const prevH = calcHealthScore(pg, pg4, pai, previousScoreRankRows, undefined, audit)
+      const prevH = calcHealthScore(pg, pg4, pai, previousScoreRankRows, undefined, audit, ownerConfirmed)
 
       const changeReason = getScoreChangeReason(currH.comps, prevH.comps)
 
@@ -2031,7 +2056,17 @@ export default function ClientDashboard() {
       })
     }).catch(() => {})
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [client, customStart, customEnd, rangePreset])
+  }, [client, customStart, customEnd, rangePreset, technicalSeoVerifiedFor])
+
+  const confirmTechnicalSeo = () => {
+    if (!client) return
+    try {
+      localStorage.setItem(`technical_seo_verified_${client.id}`, "true")
+    } catch (error) {
+      console.error("Could not save the Technical SEO confirmation", error)
+    }
+    setTechnicalSeoVerifiedFor(client.id)
+  }
 
   const handleLogout = async () => { await fetch("/api/client/logout", { method: "POST" }); router.push("/client/login") }
 
@@ -2372,6 +2407,7 @@ export default function ClientDashboard() {
                   changeReason={monthlyScore?.changeReason}
                   comps={monthlyScore?.comps}
                   aiTrafficTotal={monthlyScore?.aiTrafficTotal}
+                  onConfirmTechnicalSeo={confirmTechnicalSeo}
                 />
 
 
