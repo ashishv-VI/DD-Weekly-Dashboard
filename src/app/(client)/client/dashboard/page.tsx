@@ -27,7 +27,7 @@ interface UserBreakdownRow { type: "new" | "returning"; sessions: number; users:
 interface PagePerformanceRow { landingPage: string; users: number; sessions: number; avgEngagementTime: number; conversions: number; engagementRate: number }
 interface PageSpeedMetrics { score: number; lcp: string; cls: string; fcp: string; tbt: string; si: string }
 interface PageSpeedData { mobile: PageSpeedMetrics; desktop: PageSpeedMetrics }
-interface HealthScoreComponent { label: string; value: number; score: number; displayValue?: string }
+interface HealthScoreComponent { label: string; value: number; score: number | null; displayValue?: string }
 interface MultiPageSpeed { path: string; name: string; mobile: PageSpeedMetrics; desktop: PageSpeedMetrics }
 interface ApiData {
   gsc?: { totals: GSCTotals; daily: DailyRow[] } | null
@@ -243,19 +243,21 @@ function calcHealthScore(gsc: GSCTotals | undefined, ga4: Partial<GA4Totals> | u
     weighted += blScore * 12; totalWeight += 12
   }
 
-  // Technical SEO — crawlability (robots.txt), indexability (sitemap) and structured data
-  if (siteAudit) {
-    const checks = [...siteAudit.robots.checks, ...siteAudit.sitemap.checks, ...siteAudit.schema.checks]
-    const technicalScore = calculateTechnicalSeoScore(checks)
-    if (technicalScore.score !== null) {
-      comps.push({
-        label: "Technical SEO",
-        value: technicalScore.passed,
-        score: technicalScore.score,
-        displayValue: `${technicalScore.passed}/${technicalScore.assessed} checks passed`,
-      })
-      weighted += technicalScore.score * 10; totalWeight += 10
-    }
+  // Technical SEO — keep the row visible even if the audit could not verify the site.
+  const checks = siteAudit
+    ? [...siteAudit.robots.checks, ...siteAudit.sitemap.checks, ...siteAudit.schema.checks]
+    : []
+  const technicalScore = calculateTechnicalSeoScore(checks)
+  if (technicalScore.score !== null) {
+    comps.push({
+      label: "Technical SEO",
+      value: technicalScore.passed,
+      score: technicalScore.score,
+      displayValue: `${technicalScore.passed}/${technicalScore.assessed} checks passed`,
+    })
+    weighted += technicalScore.score * 10; totalWeight += 10
+  } else {
+    comps.push({ label: "Technical SEO", value: 0, score: null, displayValue: "Not verified" })
   }
 
   const score = totalWeight > 0 ? Math.round(weighted / totalWeight) : 0
@@ -267,13 +269,13 @@ function calcHealthScore(gsc: GSCTotals | undefined, ga4: Partial<GA4Totals> | u
 // ─── Score change reason ──────────────────────────────────────────────────────
 
 function getScoreChangeReason(
-  currComps: { label: string; value: number; score: number }[],
-  prevComps: { label: string; value: number; score: number }[]
+  currComps: HealthScoreComponent[],
+  prevComps: HealthScoreComponent[]
 ): string | null {
   let biggestDrop: { label: string; scoreDiff: number; currValue: number; prevValue: number } | null = null
   for (const curr of currComps) {
     const prev = prevComps.find(p => p.label === curr.label)
-    if (!prev) continue
+    if (!prev || curr.score === null || prev.score === null) continue
     const scoreDiff = curr.score - prev.score
     if (scoreDiff < 0 && (!biggestDrop || scoreDiff < biggestDrop.scoreDiff)) {
       biggestDrop = { label: curr.label, scoreDiff, currValue: curr.value, prevValue: prev.value }
@@ -627,7 +629,8 @@ function HealthScoreCard({ score, label, color, comps, onTabClick }: {
   score: number; label: string; color: string; comps: HealthScoreComponent[]
   onTabClick?: (tab: TabKey) => void
 }) {
-  function metricStatus(s: number) {
+  function metricStatus(s: number | null) {
+    if (s === null) return { text: "Not verified", color: "#64748b", bg: "#f1f5f9" }
     if (s >= 80) return { text: "Excellent", color: "#16a34a", bg: "#dcfce7" }
     if (s >= 60) return { text: "Good", color: "#2563eb", bg: "#dbeafe" }
     if (s >= 40) return { text: "Needs Work", color: "#d97706", bg: "#fef3c7" }
@@ -684,11 +687,11 @@ function HealthScoreCard({ score, label, color, comps, onTabClick }: {
                 <div className="text-xs font-medium text-slate-500 mb-1.5">{c.label}</div>
                 <div className="text-xl font-bold text-slate-900 mb-2 leading-none">{c.displayValue ?? formatVal(c.label, c.value)}</div>
                 <div className="h-1.5 bg-slate-200 rounded-full mb-2">
-                  <div className="h-full rounded-full transition-all" style={{ width: `${Math.min(c.score, 100)}%`, background: st.color }} />
+                  <div className="h-full rounded-full transition-all" style={{ width: `${Math.min(c.score ?? 0, 100)}%`, background: st.color }} />
                 </div>
                 <div className="flex items-center justify-between gap-1">
                   <span className="text-xs font-semibold px-2 py-0.5 rounded-full shrink-0" style={{ color: st.color, background: st.bg }}>{st.text}</span>
-                  <span className="text-xs text-slate-400 font-mono">{c.score}/100</span>
+                  <span className="text-xs text-slate-400 font-mono">{c.score === null ? "—" : `${c.score}/100`}</span>
                 </div>
               </div>
             )
@@ -1760,10 +1763,11 @@ function PremiumHealthCard({ score, gsc, ga4, multiPs, monthLabel, prevScore, pr
           {comps && comps.length > 0 && (
             <div className="border border-slate-100 rounded-lg overflow-hidden">
               {displayComps.map((c, i) => {
-                const isGood = c.score >= 70
-                const isWarn = c.score >= 40 && c.score < 70
-                const dot = isGood ? "#16a34a" : isWarn ? "#d97706" : "#dc2626"
-                const icon = isGood ? "✅" : isWarn ? "⚠️" : "❌"
+                const isGood = c.score !== null && c.score >= 70
+                const isWarn = c.score !== null && c.score >= 40 && c.score < 70
+                const isUnverified = c.score === null
+                const dot = isGood ? "#16a34a" : isWarn ? "#d97706" : isUnverified ? "#64748b" : "#dc2626"
+                const icon = isGood ? "✅" : isWarn ? "⚠️" : isUnverified ? "ℹ️" : "❌"
                 const valDisplay = c.label === "Average Position" ? `Pos ${c.value.toFixed(1)}`
                   : c.label === "Click-Through Rate" ? `${c.value.toFixed(2)}%`
                   : c.label === "Traffic Growth" || c.label === "Visitor Growth" ? `${c.value >= 0 ? "+" : ""}${c.value.toFixed(1)}%`
@@ -1773,11 +1777,11 @@ function PremiumHealthCard({ score, gsc, ga4, multiPs, monthLabel, prevScore, pr
                   : c.label === "Technical SEO" ? c.displayValue ?? `${Math.round(c.value)} checks passed`
                   : `${c.value.toFixed(0)}`
                 return (
-                  <div key={c.label} className={`flex items-center gap-2 px-3 py-1.5 text-xs ${i < comps.length - 1 ? "border-b border-slate-50" : ""} ${!isGood && !isWarn ? "bg-red-50" : ""}`}>
+                  <div key={c.label} className={`flex items-center gap-2 px-3 py-1.5 text-xs ${i < displayComps.length - 1 ? "border-b border-slate-50" : ""} ${!isGood && !isWarn && !isUnverified ? "bg-red-50" : isUnverified ? "bg-slate-50" : ""}`}>
                     <span style={{ color: dot }} className="shrink-0">{icon}</span>
                     <span className="text-slate-600 flex-1 font-medium">{c.label}</span>
                     <span className="text-slate-500 tabular-nums">{valDisplay}</span>
-                    <span className="tabular-nums font-semibold w-12 text-right" style={{ color: dot }}>{c.score}/100</span>
+                    <span className="tabular-nums font-semibold w-12 text-right" style={{ color: dot }}>{c.score === null ? "—" : `${c.score}/100`}</span>
                   </div>
                 )
               })}
