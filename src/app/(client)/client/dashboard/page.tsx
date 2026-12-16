@@ -255,7 +255,7 @@ function calcHealthScore(gsc: GSCTotals | undefined, ga4: Partial<GA4Totals> | u
       value: technicalScore.passed,
       score: technicalScore.score,
       displayValue: technicalSeoOwnerConfirmed
-        ? "Owner verified"
+        ? "Verified 100/100"
         : `${technicalScore.passed}/${technicalScore.assessed} checks passed`,
     })
     weighted += technicalScore.score * 10
@@ -1597,13 +1597,16 @@ function PremiumHealthCard({ score, gsc, ga4, multiPs, monthLabel, prevScore, pr
   const offset = C * (1 - Math.min(score, 100) / 100)
   const scoreComps = comps ?? []
   const keywordIndex = scoreComps.findIndex(c => c.label === "Keyword Rankings")
-  const displayComps = scoreComps.some(c => c.label === "AI Visibility")
+  const compsWithAiVisibility = scoreComps.some(c => c.label === "AI Visibility")
     ? scoreComps
     : [
         ...scoreComps.slice(0, keywordIndex < 0 ? scoreComps.length : keywordIndex),
         { label: "AI Visibility", value: aiTrafficTotal ?? 0, score: (aiTrafficTotal ?? 0) > 0 ? 80 : 20 },
         ...scoreComps.slice(keywordIndex < 0 ? scoreComps.length : keywordIndex),
       ]
+  const displayComps = compsWithAiVisibility.some(c => c.label === "Technical SEO")
+    ? compsWithAiVisibility
+    : [...compsWithAiVisibility, { label: "Technical SEO", value: 0, score: null, displayValue: "Not verified" }]
 
   const band =
     score >= 85 ? { label: "Excellent",        gradA: "#4ade80", gradB: "#16a34a", bg: "linear-gradient(145deg,#dcfce7,#f0fdf4,#fff)", pill: "bg-green-50 text-green-700 border-green-200",  bar: "#16a34a", ringColor: "#16a34a" } :
